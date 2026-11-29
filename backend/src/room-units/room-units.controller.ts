@@ -118,6 +118,7 @@ export class RoomUnitsController {
   @Post('hotels/:hotelId/room-units/:unitId/verify')
   @Roles('ADMIN', 'EMPLOYEE')
   async verifyHotelRoomUnit(
+    @Param('hotelId') hotelId: string,
     @Param('unitId') unitId: string,
     @Body() body: VerifyRoomUnitDto,
     @Req() req: any,
@@ -126,6 +127,7 @@ export class RoomUnitsController {
       unitId,
       this.extractActor(req),
       body?.note,
+      hotelId,
     );
   }
 

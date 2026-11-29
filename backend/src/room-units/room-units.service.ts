@@ -111,10 +111,14 @@ export class RoomUnitsService {
     unitId: string,
     actor: { id: string; role: string },
     note?: string,
+    expectedHotelId?: string,
   ): Promise<RoomUnit> {
     const unit = await this.roomUnitRepo.findOne({ where: { id: String(unitId) } });
     if (!unit) {
       throw new NotFoundException(`Phòng vật lý #${unitId} không tồn tại.`);
+    }
+    if (expectedHotelId !== undefined && String(unit.hotelId) !== String(expectedHotelId)) {
+      throw new ForbiddenException('CROSS_HOTEL_UNIT_MISMATCH: Phòng vật lý không thuộc khách sạn trên đường dẫn.');
     }
     await this.assertHotelStaffOrManager(actor, unit.hotelId, true);
 

@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  ArrayMinSize,
   IsArray,
   IsEnum,
   IsInt,
@@ -142,9 +143,16 @@ export class CreateRoomDto {
   })
   status?: RoomStatus;
 
-  @IsOptional()
+  @IsNotEmpty({
+    message:
+      'Khi tạo mới loại phòng, bắt buộc phải đưa ít nhất 1 dịch vụ vào trong phòng (dịch vụ miễn phí đi kèm hoặc gói dịch vụ trả thêm tiền).',
+  })
   @IsArray({ message: 'Danh sách dịch vụ (serviceIds) phải là một mảng' })
+  @ArrayMinSize(1, {
+    message:
+      'Khi tạo mới loại phòng, bắt buộc phải chọn ít nhất 1 dịch vụ trong phòng (dịch vụ miễn phí đi kèm hoặc gói dịch vụ trả thêm tiền).',
+  })
   @Type(() => Number)
   @IsInt({ each: true, message: 'ID dịch vụ phải là số nguyên' })
-  serviceIds?: number[];
+  serviceIds!: number[];
 }

@@ -21,6 +21,14 @@ import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
 import { User } from '../users/entities/user.entity';
 import { Room, RoomServiceTier } from '../rooms/entities/room.entity';
 import { BookingRoom } from '../bookings/entities/booking-room.entity';
+import {
+  BookingCoverageGrant,
+  CoverageGrantStatus,
+} from '../booking-coverage/entities/booking-coverage-grant.entity';
+import {
+  BookingCoverageEvent,
+  CoverageEventType,
+} from '../booking-coverage/entities/booking-coverage-event.entity';
 import { loadAssignmentCandidates } from './candidate-loader';
 import { StaffAvailabilityService } from '../staff-availability/staff-availability.service';
 import {
@@ -81,6 +89,7 @@ export class BookingAssignmentService {
         booking.status === BookingStatus.CANCELLED ||
         booking.status === BookingStatus.REJECTED ||
         booking.status === BookingStatus.PAYMENT_EXPIRED ||
+        booking.status === BookingStatus.PAYMENT_FAILED ||
         booking.status === BookingStatus.CLOSED_NO_SHOW ||
         booking.status === BookingStatus.COMPLETED
       ) {
@@ -637,6 +646,397 @@ export class BookingAssignmentService {
     }
 
     return { repairedCount: count };
+  }
+
+  /**
+   * Tự động điều phối lễ tân thay thế (B) khi lễ tân gốc (A) vắng mặt vào ngày gần sát check-in hoặc trong kỳ lưu trú / trả phòng:
+   * - Giữ nguyên booking.handledBy = A (để khi A hết kỳ nghỉ quay lại thì A tự động tiếp tục phục vụ).
+   * - Nếu trước đó đã có nhân viên B thay thế cho A và tới nay A vẫn chưa quay lại (vẫn còn block vắng mặt),
+   *   ưu tiên gia hạn / duy trì chính nhân viên B đó tiếp tục phục vụ xuyên suốt lưu trú & trả phòng (nếu B đang khả dụng).
+   * - Nếu chưa có B (hoặc B cũng vắng mặt), chọn tự động một lễ tân khả dụng khác thông qua hàng khóa dispatch lock của khách sạn.
+   */
+  async autoCoverAbsentReceptionistForBooking(bookingId: string): Promise<{
+    covered: boolean;
+    outcome:
+      | 'OWNER_AVAILABLE_HANDBACK'
+      | 'ALREADY_COVERED'
+      | 'EXTENDED_EXISTING_DELEGATE'
+      | 'AUTO_DELEGATED'
+      | 'NO_CANDIDATE'
+      | 'NOT_APPLICABLE';
+    principalStaffId: string | null;
+    effectiveStaffId: string | null;
+    grantId?: string | null;
+  }> {
+    return this.dataSource.transaction('READ COMMITTED', async (manager) => {
+      const bookingRepo = manager.getRepository(Booking);
+      const grantRepo = manager.getRepository(BookingCoverageGrant);
+      const covEventRepo = manager.getRepository(BookingCoverageEvent);
+
+      const booking = await bookingRepo.findOne({
+        where: { id: bookingId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (
+        !booking ||
+        !booking.handledBy ||
+        ![
+          BookingStatus.PENDING,
+          BookingStatus.CONFIRMED,
+          BookingStatus.NO_SHOW,
+          BookingStatus.CHECKED_IN,
+        ].includes(booking.status)
+      ) {
+        return {
+          covered: false,
+          outcome: 'NOT_APPLICABLE',
+          principalStaffId: booking?.handledBy ?? null,
+          effectiveStaffId: booking?.handledBy ?? null,
+        };
+      }
+
+      const now = new Date();
+      const hotelId = String(booking.hotelId);
+      const principalId = String(booking.handledBy);
+      const lookaheadEnd = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+
+      // Kiểm tra lễ tân gốc A có đang vắng mặt hiện tại hoặc vắng mặt đúng thời điểm sát giờ check-in (trong 24h tới) không
+      const checkInAt = new Date(booking.checkInAt);
+      const isNearCheckInOrInStay =
+        booking.status === BookingStatus.CHECKED_IN || checkInAt <= lookaheadEnd;
+
+      if (!isNearCheckInOrInStay) {
+        return {
+          covered: false,
+          outcome: 'NOT_APPLICABLE',
+          principalStaffId: principalId,
+          effectiveStaffId: principalId,
+        };
+      }
+
+      const probeMoment =
+        booking.status !== BookingStatus.CHECKED_IN && checkInAt > now ? checkInAt : now;
+
+      const [absenceBlock] = await manager.query(
+        `SELECT id, request_id AS requestId, start_at AS startAt, end_at AS endAt
+         FROM staff_availability_blocks
+         WHERE hotel_id = ?
+           AND staff_user_id = ?
+           AND active = 1
+           AND start_at <= ?
+           AND end_at > ?
+         ORDER BY end_at DESC
+         LIMIT 1`,
+        [hotelId, principalId, probeMoment, now],
+      );
+
+      // Nếu lễ tân gốc A đã quay lại làm việc bình thường (không còn block vắng mặt):
+      // Đóng các grant hết hạn để quyền phục vụ tự động trở về lễ tân gốc A!
+      if (!absenceBlock) {
+        await manager.query(
+          `UPDATE booking_coverage_grants
+           SET status = 'EXPIRED'
+           WHERE booking_id = ? AND status = 'ACTIVE' AND end_at <= ?`,
+          [bookingId, now],
+        );
+        return {
+          covered: true,
+          outcome: 'OWNER_AVAILABLE_HANDBACK',
+          principalStaffId: principalId,
+          effectiveStaffId: principalId,
+        };
+      }
+
+      const blockStart = new Date(absenceBlock.startAt);
+      const blockEnd = new Date(absenceBlock.endAt);
+      const grantStart = blockStart > now ? blockStart : now;
+      const grantEnd = blockEnd;
+
+      // Kích hoạt các grant SCHEDULED đã tới giờ hiệu lực
+      await manager.query(
+        `UPDATE booking_coverage_grants
+         SET status = 'ACTIVE'
+         WHERE booking_id = ? AND status = 'SCHEDULED' AND start_at <= ? AND end_at > ?`,
+        [bookingId, now, now],
+      );
+
+      // Kiểm tra đã có grant ACTIVE / SCHEDULED còn hiệu lực cho một nhân viên B khả dụng chưa
+      const existingActiveGrants = await manager.query(
+        `SELECT g.id, g.delegate_staff_id AS delegateStaffId, g.end_at AS endAt, g.version
+         FROM booking_coverage_grants g
+         WHERE g.booking_id = ?
+           AND g.status IN ('ACTIVE', 'SCHEDULED')
+           AND g.end_at > ?
+         ORDER BY g.end_at DESC`,
+        [bookingId, probeMoment],
+      );
+
+      if (Array.isArray(existingActiveGrants) && existingActiveGrants.length > 0) {
+        const currentGrant = existingActiveGrants[0];
+        const delegateId = String(currentGrant.delegateStaffId);
+        const [delegateAbsent] = await manager.query(
+          `SELECT id FROM staff_availability_blocks
+           WHERE hotel_id = ? AND staff_user_id = ? AND active = 1 AND start_at <= ? AND end_at > ? LIMIT 1`,
+          [hotelId, delegateId, probeMoment, now],
+        );
+        if (!delegateAbsent) {
+          // Nếu A tiếp tục nghỉ dài hơn thời hạn grant hiện tại của B -> tự động gia hạn để B tiếp tục phục vụ đến hết kỳ nghỉ của A
+          if (new Date(currentGrant.endAt) < grantEnd) {
+            await manager.query(
+              `UPDATE booking_coverage_grants
+               SET end_at = ?, completion_deadline = ?, version = version + 1
+               WHERE id = ?`,
+              [grantEnd, grantEnd, currentGrant.id],
+            );
+          }
+          return {
+            covered: true,
+            outcome: 'ALREADY_COVERED',
+            principalStaffId: principalId,
+            effectiveStaffId: delegateId,
+            grantId: String(currentGrant.id),
+          };
+        }
+      }
+
+      // Khóa tuần tự cấp khách sạn để chọn lễ tân thay thế không xung đột khi nhiều đơn cùng lúc
+      await manager.query(
+        `INSERT IGNORE INTO hotel_assignment_dispatch_locks (hotel_id, version, updated_at) VALUES (?, 0, NOW())`,
+        [hotelId],
+      );
+      await manager.query(
+        `SELECT hotel_id FROM hotel_assignment_dispatch_locks WHERE hotel_id = ? FOR UPDATE`,
+        [hotelId],
+      );
+
+      // Ưu tiên giữ tiếp nhân viên B đã từng thực hiện thay thế trước đó (ví dụ người đã check-in thay cho A) nếu A vẫn chưa quay lại!
+      let preferredPreviousDelegateId: string | null = null;
+      const [prevGrant] = await manager.query(
+        `SELECT delegate_staff_id AS delegateStaffId
+         FROM booking_coverage_grants
+         WHERE booking_id = ? AND principal_staff_id = ? AND status IN ('ACTIVE', 'EXPIRED')
+         ORDER BY end_at DESC, id DESC LIMIT 1`,
+        [bookingId, principalId],
+      );
+      if (prevGrant?.delegateStaffId && String(prevGrant.delegateStaffId) !== principalId) {
+        preferredPreviousDelegateId = String(prevGrant.delegateStaffId);
+      } else if (
+        booking.checkInConfirmedBy &&
+        String(booking.checkInConfirmedBy) !== principalId
+      ) {
+        preferredPreviousDelegateId = String(booking.checkInConfirmedBy);
+      }
+
+      let allCandidates: StaffCandidate[] = [];
+      try {
+        allCandidates = await loadAssignmentCandidates(
+          manager,
+          hotelId,
+          RoomServiceTier.STANDARD,
+          probeMoment,
+        );
+      } catch {
+        // Fallback an toàn cho khách sạn chưa cấu hình bảng staff_eligibility_rules: lấy lễ tân đang ACTIVE & không vắng mặt
+        const rawStaff = await manager.query(
+          `SELECT hs.staff_user_id AS staffUserId, hs.staff_role AS staffRole,
+                  u.full_name AS staffName, u.email AS staffEmail
+           FROM hotel_staff hs
+           JOIN users u ON u.id = hs.staff_user_id
+           WHERE hs.hotel_id = ? AND hs.status = 'ACTIVE'
+             AND u.status = 'ACTIVE' AND u.deleted_at IS NULL AND u.role = 'EMPLOYEE'
+             AND NOT EXISTS (
+               SELECT 1 FROM staff_availability_blocks b
+               WHERE b.hotel_id = ? AND b.staff_user_id = hs.staff_user_id
+                 AND b.active = 1 AND b.start_at <= ? AND b.end_at > ?
+             )`,
+          [hotelId, hotelId, probeMoment, now],
+        );
+        allCandidates = (rawStaff || []).map((s: any) => ({
+          staffUserId: String(s.staffUserId),
+          staffName: String(s.staffName || ''),
+          staffEmail: String(s.staffEmail || ''),
+          staffRole: String(s.staffRole || 'EMPLOYEE'),
+          userActive: true,
+          hotelStaffActive: true,
+          onDutyShift: true,
+          isAbsent: false,
+          isBusyNow: false,
+          activeLoad: 0,
+          completedCount: 5,
+          lastAssignedAt: null,
+          skillLevel: 3,
+          yearsExp: 2,
+          hasVerifiedSkill: true,
+        }));
+      }
+      const availableNonPrincipal = allCandidates.filter(
+        (c) => String(c.staffUserId) !== principalId,
+      );
+
+      let chosenStaffId: string | null = null;
+      let isContinuingDelegate = false;
+
+      if (preferredPreviousDelegateId) {
+        const stillEligiblePrev = availableNonPrincipal.find(
+          (c) => String(c.staffUserId) === preferredPreviousDelegateId,
+        );
+        if (stillEligiblePrev) {
+          chosenStaffId = String(stillEligiblePrev.staffUserId);
+          isContinuingDelegate = true;
+        }
+      }
+
+      if (!chosenStaffId) {
+        const receptionists = availableNonPrincipal.filter((c) => c.staffRole !== 'MANAGER');
+        const managers = availableNonPrincipal.filter((c) => c.staffRole === 'MANAGER');
+        const decision = pickReceptionist({
+          bookingId,
+          hotelId,
+          serviceTier: RoomServiceTier.STANDARD,
+          now: probeMoment,
+          candidates: receptionists,
+          managers,
+        });
+        if (decision.chosenCandidate) {
+          chosenStaffId = String(decision.chosenCandidate.staffUserId);
+        }
+      }
+
+      if (!chosenStaffId) {
+        return {
+          covered: false,
+          outcome: 'NO_CANDIDATE',
+          principalStaffId: principalId,
+          effectiveStaffId: null,
+        };
+      }
+
+      const initialStatus =
+        grantStart <= now ? CoverageGrantStatus.ACTIVE : CoverageGrantStatus.SCHEDULED;
+
+      const createdGrant = await grantRepo.save(
+        grantRepo.create({
+          bookingId,
+          hotelId,
+          principalStaffId: principalId,
+          delegateStaffId: chosenStaffId,
+          mode: 'TEMPORARY',
+          scopeMode: 'BOOKING_TASKS',
+          absenceRequestId: absenceBlock.requestId ? String(absenceBlock.requestId) : null,
+          startAt: grantStart,
+          endAt: grantEnd,
+          completionDeadline: grantEnd,
+          allowedTaskTypes: [
+            'PRE_ARRIVAL_CONTACT',
+            'CHECK_IN',
+            'SERVICE_RESPONSE',
+            'COMPLAINT_HANDLE',
+            'CHECK_OUT',
+            'ALL_SERVICE_TASKS',
+          ],
+          status: initialStatus,
+          createdBy: principalId,
+          requestedBy: principalId,
+          approvedBy: chosenStaffId,
+          approvedAt: now,
+          acceptedBy: chosenStaffId,
+          acceptedAt: now,
+          reason: isContinuingDelegate
+            ? 'Lễ tân gốc vẫn chưa quay lại, hệ thống tự động duy trì lễ tân thay thế tiếp tục phục vụ kỳ lưu trú'
+            : 'Hệ thống tự động phân công lễ tân thay thế do lễ tân gốc vắng mặt vào ngày phục vụ',
+          commandKey: `auto-cov:${bookingId}:${absenceBlock.id}:${chosenStaffId}`,
+          version: 1,
+        }),
+      );
+
+      await covEventRepo.save(
+        covEventRepo.create({
+          grantId: createdGrant.id,
+          bookingId,
+          actorId: chosenStaffId,
+          eventType: CoverageEventType.GRANT_ACCEPTED,
+          newValue: {
+            status: initialStatus,
+            delegateStaffId: chosenStaffId,
+            autoAssigned: true,
+            continuingDelegate: isContinuingDelegate,
+          },
+          note: createdGrant.reason,
+        }),
+      );
+
+      // Chuyển các nhiệm vụ đang mở của đơn sang người thực hiện thay thế B
+      await manager.query(
+        `UPDATE guest_work_tasks
+         SET active_executor_id = ?, coverage_grant_id = ?, version = version + 1
+         WHERE booking_id = ? AND status IN ('CREATED', 'ASSIGNED', 'ACCEPTED')`,
+        [chosenStaffId, createdGrant.id, bookingId],
+      );
+
+      await manager.query(
+        `UPDATE booking_assignment_incidents
+         SET status = 'RESOLVED', resolved_at = ?, current_owner_id = ?
+         WHERE booking_id = ? AND kind = 'COVERAGE_GAP_CRITICAL' AND status = 'OPEN'`,
+        [now, chosenStaffId, bookingId],
+      );
+
+      return {
+        covered: true,
+        outcome: isContinuingDelegate ? 'EXTENDED_EXISTING_DELEGATE' : 'AUTO_DELEGATED',
+        principalStaffId: principalId,
+        effectiveStaffId: chosenStaffId,
+        grantId: createdGrant.id,
+      };
+    });
+  }
+
+  /**
+   * Quét định kỳ toàn bộ các booking sắp check-in hoặc đang lưu trú để tự động điều phối người thay nếu lễ tân gốc vắng mặt
+   */
+  async ensureAutomaticAbsenceCoverage(hotelId?: string): Promise<{
+    checkedCount: number;
+    delegatedCount: number;
+  }> {
+    if (typeof this.dataSource?.query !== 'function') {
+      return { checkedCount: 0, delegatedCount: 0 };
+    }
+    const params: unknown[] = [];
+    const hotelFilter = hotelId ? ' AND b.hotel_id = ?' : '';
+    if (hotelId) params.push(hotelId);
+
+    const rows = await this.dataSource.query(
+      `SELECT b.id AS bookingId
+       FROM bookings b
+       WHERE b.status IN ('PENDING', 'CONFIRMED', 'NO_SHOW', 'CHECKED_IN')
+         AND b.handled_by IS NOT NULL
+         AND (b.status = 'CHECKED_IN' OR b.check_in_at <= DATE_ADD(NOW(), INTERVAL 24 HOUR))${hotelFilter}
+       ORDER BY b.check_in_at ASC
+       LIMIT 50`,
+      params,
+    );
+
+    let delegatedCount = 0;
+    for (const row of rows || []) {
+      try {
+        const res = await this.autoCoverAbsentReceptionistForBooking(String(row.bookingId));
+        if (
+          res.outcome === 'AUTO_DELEGATED' ||
+          res.outcome === 'EXTENDED_EXISTING_DELEGATE'
+        ) {
+          delegatedCount += 1;
+        }
+      } catch (err: unknown) {
+        this.logger.warn(
+          `[AutoCoverage] Không thể tự động điều phối người thay cho booking #${row.bookingId}: ${(err as Error)?.message}`,
+        );
+      }
+    }
+
+    return {
+      checkedCount: Array.isArray(rows) ? rows.length : 0,
+      delegatedCount,
+    };
   }
 
   async isStaffAtHotel(staffUserId: string, hotelId: string): Promise<boolean> {

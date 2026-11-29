@@ -54,10 +54,22 @@ export class RateLimiterGuard implements CanActivate {
     const route = `${controllerName}:${handlerName}`;
 
     const trustProxy = process.env.TRUST_PROXY === 'true';
+    const socketRemoteIp = (request.socket?.remoteAddress || request.ip || '').replace(/^::ffff:/, '');
+    const trustedProxyList = (process.env.TRUSTED_PROXY_IPS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const isFromTrustedProxy =
+      trustProxy &&
+      (trustedProxyList.length === 0 ||
+        trustedProxyList.includes(socketRemoteIp) ||
+        socketRemoteIp === '127.0.0.1' ||
+        socketRemoteIp === '::1');
+    const forwardedIp = isFromTrustedProxy
+      ? (request.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim()
+      : undefined;
     let rawIp =
-      (trustProxy
-        ? (request.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim()
-        : undefined) ||
+      forwardedIp ||
       request.ip ||
       request.socket?.remoteAddress ||
       'unknown';
@@ -190,6 +202,13 @@ export class RateLimiterGuard implements CanActivate {
         const { limit, windowMs } = options.slidingWindow;
         const key = `mem:ip:${rawIp}:${route}`;
         const now = Date.now();
+        if (this.emergencyIpWindows.size > 5000) {
+          for (const [k, tsList] of this.emergencyIpWindows.entries()) {
+            const active = tsList.filter((ts) => now - ts < windowMs);
+            if (active.length === 0) this.emergencyIpWindows.delete(k);
+            else this.emergencyIpWindows.set(k, active);
+          }
+        }
         const timestamps = (this.emergencyIpWindows.get(key) || []).filter(
           (ts) => now - ts < windowMs,
         );

@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
@@ -16,6 +17,7 @@ import { UpdateStaffDto } from './dto/update-staff.dto';
 import { UpdateStatusDto } from './dto/update-status.dto';
 import { Role } from './entities/role.entity';
 import { User } from './entities/user.entity';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
 
 @Injectable()
 export class UsersService {
@@ -24,6 +26,7 @@ export class UsersService {
     private readonly usersRepository: Repository<User>,
     @InjectRepository(Role)
     private readonly rolesRepository: Repository<Role>,
+    @Optional() private readonly realtimeGateway?: RealtimeGateway,
   ) {}
 
   /**
@@ -94,7 +97,8 @@ export class UsersService {
          INNER JOIN hotel_staff hs ON hs.hotel_id = b.hotel_id
            AND hs.staff_user_id = ?
            AND hs.status = 'ACTIVE'
-         WHERE u.role = 'CUSTOMER' AND u.deleted_at IS NULL${hotelFilterSql}
+         WHERE u.role = 'CUSTOMER' AND u.deleted_at IS NULL
+           AND (hs.staff_role = 'MANAGER' OR b.handled_by = hs.staff_user_id)${hotelFilterSql}
          ORDER BY u.created_at DESC`,
         params,
       );
@@ -166,7 +170,19 @@ export class UsersService {
     }
 
     user.status = dto.status;
-    return this.usersRepository.save(user);
+    const saved = await this.usersRepository.save(user);
+    if (String(dto.status) !== 'ACTIVE') {
+      if (typeof this.usersRepository.manager?.query === 'function') {
+        await this.usersRepository.manager
+          .query(
+            `UPDATE refresh_tokens SET status = 'REVOKED', revoked_at = NOW() WHERE user_id = ? AND status = 'ACTIVE'`,
+            [user.id],
+          )
+          .catch(() => null);
+      }
+      this.realtimeGateway?.disconnectUserSockets(user.id);
+    }
+    return saved;
   }
 
   /**
@@ -277,6 +293,15 @@ export class UsersService {
 
     const user = await this.findOneStaff(id);
     await this.usersRepository.softDelete(user.id);
+    if (typeof this.usersRepository.manager?.query === 'function') {
+      await this.usersRepository.manager
+        .query(
+          `UPDATE refresh_tokens SET status = 'REVOKED', revoked_at = NOW() WHERE user_id = ? AND status = 'ACTIVE'`,
+          [user.id],
+        )
+        .catch(() => null);
+    }
+    this.realtimeGateway?.disconnectUserSockets(user.id);
   }
 
   /**
@@ -327,6 +352,18 @@ export class UsersService {
     const user = await this.findOneStaff(id);
     user.status = dto.status;
 
-    return this.usersRepository.save(user);
+    const saved = await this.usersRepository.save(user);
+    if (String(dto.status) !== 'ACTIVE') {
+      if (typeof this.usersRepository.manager?.query === 'function') {
+        await this.usersRepository.manager
+          .query(
+            `UPDATE refresh_tokens SET status = 'REVOKED', revoked_at = NOW() WHERE user_id = ? AND status = 'ACTIVE'`,
+            [user.id],
+          )
+          .catch(() => null);
+      }
+      this.realtimeGateway?.disconnectUserSockets(user.id);
+    }
+    return saved;
   }
 }

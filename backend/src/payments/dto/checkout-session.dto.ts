@@ -1,16 +1,33 @@
 import { Type } from 'class-transformer';
 import {
+  IsArray,
   IsDateString,
   IsEmail,
   IsInt,
+  IsNotEmpty,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
+
+export class CheckoutSelectedServiceDto {
+  @IsString()
+  @IsNotEmpty()
+  serviceId!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  quantity!: number;
+}
 
 export class CheckoutSessionDto {
   @IsString()
+  @IsNotEmpty()
   roomId!: string;
 
   @IsOptional()
@@ -32,6 +49,24 @@ export class CheckoutSessionDto {
   @IsInt()
   @Min(1)
   totalGuests!: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  adultsCount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  childrenCount?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CheckoutSelectedServiceDto)
+  selectedServices?: CheckoutSelectedServiceDto[];
 
   @IsString()
   @MaxLength(150)

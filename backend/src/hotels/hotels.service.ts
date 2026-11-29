@@ -544,7 +544,7 @@ export class HotelsService {
    */
   async isHotelManager(userId: string | number, hotelId: string | number): Promise<boolean> {
     const result = await this.dataSource.query(
-      `SELECT id FROM hotel_staff WHERE hotel_id = ? AND staff_user_id = ? AND staff_role = 'MANAGER' AND status = 'ACTIVE' LIMIT 1`,
+      `SELECT id FROM hotel_staff WHERE hotel_id = ? AND staff_user_id = ? AND staff_role IN ('MANAGER', 'QUAN_LY') AND status = 'ACTIVE' LIMIT 1`,
       [hotelId, userId],
     );
     return Array.isArray(result) && result.length > 0;

@@ -54,11 +54,33 @@ async function bootstrap() {
   // Tất cả API đều bắt đầu bằng /api
   app.setGlobalPrefix('api');
 
-  // Cho phép frontend Next.js gọi sang backend
+  // Cho phép frontend Next.js gọi sang backend kèm HttpOnly Cookie và các Custom Security Headers
+  const rawFrontendUrl =
+    configService.get<string>('FRONTEND_URL') ?? 'http://localhost:3000';
+  const allowedCorsOrigins = rawFrontendUrl
+    .split(',')
+    .map((u) => u.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (process.env.NODE_ENV !== 'production') {
+    if (!allowedCorsOrigins.includes('http://localhost:3000')) {
+      allowedCorsOrigins.push('http://localhost:3000');
+    }
+    if (!allowedCorsOrigins.includes('http://127.0.0.1:3000')) {
+      allowedCorsOrigins.push('http://127.0.0.1:3000');
+    }
+  }
   app.enableCors({
-    origin:
-      configService.get<string>('FRONTEND_URL') ?? 'http://localhost:3000',
+    origin: allowedCorsOrigins,
     credentials: true,
+    methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Auth-Context',
+      'X-Requested-With',
+      'Idempotency-Key',
+      'Accept',
+    ],
   });
 
   // Validate dữ liệu request toàn hệ thống

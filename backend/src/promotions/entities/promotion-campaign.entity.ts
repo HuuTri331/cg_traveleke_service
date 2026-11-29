@@ -110,9 +110,16 @@ export class PromotionCampaign {
   @Column({ name: 'redemptions_count', type: 'int', unsigned: true, default: 0 }) redemptionsCount!: number;
   @Column({ name: 'package_config_json', type: 'simple-json', nullable: true })
   packageConfig!: {
+    promotionKind?: 'ROOM_RENTAL' | 'ROOM_SERVICE';
     includedQuotas?: Array<{ serviceCode: string; serviceName: string; quantity: number }>;
     roomPriceDiscountPercent?: number;
     allocatedRoomIds?: string[];
+    roomSelectionMode?: 'ALL_ROOMS' | 'SELECTED_ROOMS';
+    applyRoomDiscount?: boolean;
+    applyServiceDiscount?: boolean;
+    serviceSelectionMode?: 'NONE' | 'ALL_ROOM_SERVICES' | 'SELECTED_ROOM_SERVICES';
+    serviceDiscountType?: PromotionDiscountType;
+    serviceDiscountValue?: number;
   } | null;
   @Column({ type: 'int', unsigned: true, default: 1 }) version!: number;
   @Column({ name: 'created_by', type: 'bigint', unsigned: true }) createdBy!: string;

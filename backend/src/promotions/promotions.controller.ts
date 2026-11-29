@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Get,
   Param,
+  Patch,
   Post,
   Query,
   UseGuards,
@@ -21,6 +22,7 @@ import {
   QuoteServiceItemDto,
   RedeemBenefitDto,
   SettleRefundDto,
+  UpdatePromotionCampaignDto,
 } from './dto/promotions.dto';
 
 @Controller(['promotions', 'pricing-promotions'])
@@ -32,6 +34,15 @@ export class PromotionsController {
   @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
   async getPublicActive(@Param('hotelId') hotelId: string) {
     return await this.promotionsService.getPublicActiveCampaigns(hotelId);
+  }
+
+  @Get(['hotels/:hotelId/eligibility-catalog', 'hotel/:hotelId/eligibility-catalog'])
+  @Roles('ADMIN', 'EMPLOYEE')
+  async getHotelPromotionCatalog(
+    @Param('hotelId') hotelId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    return await this.promotionsService.getHotelPromotionCatalog(hotelId, user);
   }
 
   @Post(['hotels/:hotelId/campaigns', 'hotels/:hotelId/promotions'])
@@ -46,6 +57,27 @@ export class PromotionsController {
     }
     dto.hotelId = hotelId;
     return await this.promotionsService.createCampaign(user, dto);
+  }
+
+  @Patch(['hotels/:hotelId/campaigns/:id', 'hotels/:hotelId/promotions/:id'])
+  @Roles('ADMIN', 'EMPLOYEE')
+  async updateHotelCampaign(
+    @Param('hotelId') hotelId: string,
+    @Param('id') id: string,
+    @CurrentUser() user: { id: string; role: string },
+    @Body() dto: UpdatePromotionCampaignDto,
+  ) {
+    return await this.promotionsService.updateCampaign(user, id, dto, hotelId);
+  }
+
+  @Patch('campaigns/:id')
+  @Roles('ADMIN', 'EMPLOYEE')
+  async updateCampaign(
+    @Param('id') id: string,
+    @CurrentUser() user: { id: string; role: string },
+    @Body() dto: UpdatePromotionCampaignDto,
+  ) {
+    return await this.promotionsService.updateCampaign(user, id, dto);
   }
 
   @Get(['hotels/:hotelId/campaigns', 'hotels/:hotelId/promotions'])

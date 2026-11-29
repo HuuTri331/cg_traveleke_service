@@ -67,3 +67,4 @@
    - Bảng Dashboard Header tích hợp đèn **Realtime Live** và chuông thông báo trực tiếp.
    - Kiểm soát gian lận tuyệt đối với **Audit Log Engine** (biết ai đổi giá phòng, ai duyệt đơn, đổi từ giá bao nhiêu sang bao nhiêu).
    - Bảo vệ hệ thống khỏi tấn công DDoS và scraping với **Rate Limiting Đa Tầng Redis**.
+

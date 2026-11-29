@@ -38,6 +38,7 @@ export class InventoryService {
     checkInAt: Date,
     checkOutAt: Date,
     manager?: EntityManager,
+    excludeBookingId?: string,
   ): Promise<number> {
     const repo = manager ? manager.getRepository(BookingHold) : this.holdRepo;
     const now = new Date();
@@ -57,19 +58,33 @@ export class InventoryService {
         },
       );
 
+    if (excludeBookingId) {
+      qb.andWhere('hold.booking_id != :excludeBookingId', { excludeBookingId });
+    }
+
+    // Khi đang ở trong transaction giữ chỗ (sau khi đã khóa rooms FOR UPDATE),
+    // bắt buộc dùng đọc có khóa (locking current read) để tránh lỗi MySQL REPEATABLE READ
+    // đọc lại snapshot cũ trước thời điểm chờ khóa, triệt tiêu hoàn toàn overbooking khi còn 1 phòng cuối!
+    if (manager && typeof qb.setLock === 'function') {
+      qb.setLock('pessimistic_read');
+    }
+
     const result = await qb.getRawOne();
     // Legacy reservations without ANY hold still consume capacity. A released hold must
     // never be resurrected through this compatibility branch. No max(two totals).
     const em = manager || this.holdRepo.manager;
-    const [legacy] = await em.query(`SELECT COALESCE(SUM(br.quantity), 0) AS occupied
+    const lockClause = manager ? ' LOCK IN SHARE MODE' : '';
+    const [legacy] = await em.query(
+      `SELECT COALESCE(SUM(br.quantity), 0) AS occupied
       FROM booking_rooms br JOIN bookings b ON b.id = br.booking_id
       WHERE br.room_id = ? AND b.check_in_at < ? AND b.check_out_at > ?
         AND b.status IN ('PENDING','CONFIRMED','CHECKED_IN','NO_SHOW','CLOSED_NO_SHOW')
         AND NOT EXISTS (SELECT 1 FROM booking_holds bh WHERE bh.booking_id = b.id)
         AND (b.booking_source IN ('WALK_IN','PHONE') OR EXISTS (
-          SELECT 1 FROM payment_transactions pt WHERE pt.booking_id = b.id AND pt.status = 'PAID'))`,
-      [roomId, checkOutAt, checkInAt]);
-    return Number(result?.occupied || 0) + Number(legacy.occupied);
+          SELECT 1 FROM payment_transactions pt WHERE pt.booking_id = b.id AND pt.status = 'PAID'))${lockClause}`,
+      [roomId, checkOutAt, checkInAt],
+    );
+    return Number(result?.occupied || 0) + Number(legacy?.occupied || 0);
   }
 
   /**
@@ -126,7 +141,7 @@ export class InventoryService {
       quantity,
       checkInAt,
       checkOutAt,
-      holdMinutes = 15,
+      holdMinutes = 20,
     } = params;
 
     if (quantity <= 0) {
@@ -152,12 +167,13 @@ export class InventoryService {
         throw new ConflictException('Loại phòng này hiện không khả dụng để đặt.');
       }
 
-      // 2. Query occupied rooms in interval [checkInAt, checkOutAt)
+      // 2. Query occupied rooms in interval [checkInAt, checkOutAt) excluding current bookingId if updating
       const occupied = await this.getOccupiedRooms(
         roomId,
         checkInAt,
         checkOutAt,
         manager,
+        bookingId,
       );
       const available = room.totalRooms - occupied;
 
@@ -284,7 +300,7 @@ export class InventoryService {
       return hold;
     }
 
-    // 3. RELEASED hoặc EXPIRED -> Kiểm tra số phòng trống và reacquire trên CÙNG 1 ROW
+    // 3. RELEASED hoặc HELD nhưng đã quá hạn -> Kiểm tra số phòng trống (loại trừ chính hold của booking này) và reacquire trên CÙNG 1 ROW
     const room = await manager.getRepository(Room).findOne({
       where: { id: hold.roomId },
       lock: { mode: 'pessimistic_write' },
@@ -299,6 +315,7 @@ export class InventoryService {
       hold.checkInAt,
       hold.checkOutAt,
       manager,
+      bookingId,
     );
 
     if (room.totalRooms - occupied < hold.quantity) {
@@ -308,7 +325,7 @@ export class InventoryService {
     }
 
     hold.status = BookingHoldStatus.HELD;
-    hold.holdExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
+    hold.holdExpiresAt = new Date(Date.now() + 20 * 60 * 1000);
     hold.releasedAt = null;
     hold.releaseReason = null;
     hold.committedAt = null;
@@ -425,6 +442,7 @@ export class InventoryService {
       hold.checkInAt,
       hold.checkOutAt,
       manager,
+      bookingId,
     );
     const available = room.totalRooms - occupied;
 

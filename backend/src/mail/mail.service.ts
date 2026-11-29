@@ -3,6 +3,46 @@ import { ConfigService } from '@nestjs/config';
 import * as nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
 
+export class InvalidMailboxDeliveryError extends Error {
+  readonly isPermanentRecipientError: boolean;
+
+  constructor(message: string, isPermanentRecipientError = false) {
+    super(message);
+    this.name = 'InvalidMailboxDeliveryError';
+    this.isPermanentRecipientError = isPermanentRecipientError;
+  }
+}
+
+function escapeHtml(input: unknown): string {
+  const str = String(input ?? '');
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isPermanentSmtpRejection(error: any): boolean {
+  const code = Number(error?.responseCode || 0);
+  if (code >= 550 && code <= 559) {
+    return true;
+  }
+  const msg = String(error?.response || error?.message || '').toLowerCase();
+  return (
+    msg.includes('5.1.1') ||
+    msg.includes('5.1.2') ||
+    msg.includes('5.1.3') ||
+    msg.includes('does not exist') ||
+    msg.includes('user unknown') ||
+    msg.includes('no such user') ||
+    msg.includes('recipient address rejected') ||
+    msg.includes('address rejected') ||
+    msg.includes('invalid recipient') ||
+    msg.includes('mailbox unavailable')
+  );
+}
+
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
@@ -35,14 +75,16 @@ export class MailService {
       },
     });
 
-    // Kiểm tra kết nối SMTP lúc khởi tạo
-    this.transporter.verify((err) => {
-      if (err) {
-        this.logger.error(`SMTP Connection failed: ${err.message}`);
-      } else {
-        this.logger.log('SMTP Server is ready to deliver verification emails.');
-      }
-    });
+    // Kiểm tra kết nối SMTP lúc khởi tạo (bỏ qua trong môi trường test để tránh giữ socket mở)
+    if (process.env.NODE_ENV !== 'test') {
+      this.transporter.verify((err) => {
+        if (err) {
+          this.logger.error(`SMTP Connection failed: ${err.message}`);
+        } else {
+          this.logger.log('SMTP Server is ready to deliver verification emails.');
+        }
+      });
+    }
   }
 
   /**
@@ -57,7 +99,9 @@ export class MailService {
       'FRONTEND_URL',
       'http://localhost:3000',
     );
-    const verifyUrl = `${frontendUrl}/verify-email?token=${token}&email=${encodeURIComponent(to)}`;
+    const verifyUrl = `${frontendUrl}/verify-email?token=${encodeURIComponent(token)}&email=${encodeURIComponent(to)}`;
+    const safeFullName = escapeHtml(fullName || 'Quý khách');
+    const safeVerifyUrl = escapeHtml(verifyUrl);
     const from = this.configService.get<string>(
       'MAIL_FROM',
       '"Traveleke Support" <dangquangminhdn76@gmail.com>',
@@ -73,17 +117,17 @@ export class MailService {
       <style>
         body { margin: 0; padding: 0; background-color: #f4f7fb; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
         .container { max-width: 600px; margin: 30px auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.06); }
-        .header { background: linear-gradient(135deg, #1e40af 0%, #3b82f6 100%); padding: 36px 30px; text-align: center; }
+        .header { background: linear-gradient(135deg, #1E4752 0%, #2a6270 100%); padding: 36px 30px; text-align: center; }
         .header h1 { color: #ffffff; margin: 0; font-size: 26px; font-weight: 700; letter-spacing: -0.5px; }
-        .header p { color: #dbeafe; margin: 8px 0 0 0; font-size: 14px; }
+        .header p { color: #f8dfa1; margin: 8px 0 0 0; font-size: 14px; }
         .content { padding: 36px 32px; color: #334155; line-height: 1.6; }
         .greeting { font-size: 18px; font-weight: 600; color: #0f172a; margin-bottom: 16px; }
         .btn-wrapper { text-align: center; margin: 32px 0; }
-        .btn { display: inline-block; padding: 14px 36px; background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%); color: #ffffff !important; text-decoration: none; font-size: 15px; font-weight: 600; border-radius: 10px; box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35); transition: all 0.2s ease; }
+        .btn { display: inline-block; padding: 14px 36px; background: #1E4752; color: #ffffff !important; text-decoration: none; font-size: 15px; font-weight: 600; border-radius: 10px; box-shadow: 0 4px 12px rgba(30, 71, 82, 0.35); }
         .link-fallback { background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px; font-size: 12px; color: #64748b; word-break: break-all; margin-top: 24px; }
         .footer { background-color: #f8fafc; padding: 24px 32px; text-align: center; font-size: 12px; color: #94a3b8; border-top: 1px solid #f1f5f9; }
         .footer p { margin: 4px 0; }
-        .badge { display: inline-block; background-color: #eff6ff; color: #1d4ed8; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; margin-bottom: 12px; }
+        .badge { display: inline-block; background-color: #fef3c7; color: #92400e; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; margin-bottom: 12px; }
       </style>
     </head>
     <body>
@@ -93,21 +137,21 @@ export class MailService {
           <p>Nền tảng đặt phòng và du lịch trực tuyến hàng đầu</p>
         </div>
         <div class="content">
-          <div class="badge">XÁC THỰC EMAIL</div>
-          <div class="greeting">Xin chào ${fullName || 'Quý khách'},</div>
-          <p>Cảm ơn bạn đã đăng ký tài khoản tại <strong>Traveleke</strong>! Để bảo vệ tài khoản và kích hoạt đầy đủ các quyền lợi đặt phòng khách sạn, vui lòng nhấn vào nút xác thực bên dưới:</p>
+          <div class="badge">XÁC THỰC EMAIL BẮT BUỘC</div>
+          <div class="greeting">Xin chào ${safeFullName},</div>
+          <p>Cảm ơn bạn đã đăng ký tài khoản tại <strong>Traveleke</strong>! Tài khoản của bạn hiện đang ở trạng thái <strong>Chưa xác thực</strong>. Để kích hoạt tài khoản chính thức và đăng nhập sử dụng dịch vụ, vui lòng nhấn vào nút bên dưới:</p>
           
           <div class="btn-wrapper">
-            <a href="${verifyUrl}" class="btn" target="_blank">Xác Thực Tài Khoản Ngay</a>
+            <a href="${safeVerifyUrl}" class="btn" target="_blank" rel="noopener noreferrer">Xác Thực Tài Khoản Ngay</a>
           </div>
 
           <p style="font-size: 13px; color: #64748b;">
-            ⚠️ <em>Liên kết xác thực này có hiệu lực trong vòng <strong>24 giờ</strong>.</em>
+            ⚠️ <em>Liên kết xác thực dùng một lần và có hiệu lực trong vòng <strong>24 giờ</strong>. Nếu chưa nhấn xác thực, tài khoản sẽ chưa thể đăng nhập.</em>
           </p>
 
           <div class="link-fallback">
             Nếu nút bấm trên không hoạt động, bạn có thể sao chép và dán liên kết sau vào trình duyệt:<br>
-            <a href="${verifyUrl}" style="color: #2563eb;">${verifyUrl}</a>
+            <a href="${safeVerifyUrl}" style="color: #1E4752;">${safeVerifyUrl}</a>
           </div>
         </div>
         <div class="footer">
@@ -126,12 +170,28 @@ export class MailService {
         subject: '✈️ [Traveleke] Kích hoạt và xác thực tài khoản khách hàng',
         html: htmlContent,
       });
-      this.logger.log(`Verification email sent to ${to}: ${info.messageId}`);
+
+      const rejectedList = Array.isArray(info?.rejected) ? info.rejected : [];
+      if (rejectedList.length > 0) {
+        throw new InvalidMailboxDeliveryError(
+          `Địa chỉ Gmail "${to}" bị máy chủ thư từ chối tiếp nhận (hộp thư không tồn tại).`,
+          true,
+        );
+      }
+
+      this.logger.log(`Verification email sent to ${to}: ${info?.messageId}`);
       return true;
     } catch (error) {
+      if (error instanceof InvalidMailboxDeliveryError) {
+        throw error;
+      }
       const msg = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Failed to send verification email to ${to}: ${msg}`);
-      throw new Error(`Không thể gửi email xác thực: ${msg}`);
+      const isPerm = isPermanentSmtpRejection(error);
+      this.logger.error(`Failed to send verification email to ${to} (permanent=${isPerm}): ${msg}`);
+      throw new InvalidMailboxDeliveryError(
+        `Không thể gửi email xác thực tới "${to}": ${msg}`,
+        isPerm,
+      );
     }
   }
 
@@ -155,7 +215,10 @@ export class MailService {
       'MAIL_FROM',
       '"Traveleke" <dangquangminhdn76@gmail.com>',
     );
-    const formattedAmount = Number(data.amount).toLocaleString('vi-VN');
+    const formattedAmount = escapeHtml(Number(data.amount).toLocaleString('vi-VN'));
+    const safeContact = escapeHtml(data.contactName);
+    const safeBookingCode = escapeHtml(data.bookingCode);
+    const safeTxnNo = escapeHtml(data.vnpTransactionNo);
 
     const htmlContent = `
     <!DOCTYPE html>
@@ -180,14 +243,14 @@ export class MailService {
           <p style="margin:6px 0 0 0; font-size:14px; opacity:0.9;">Cổng thanh toán VNPay</p>
         </div>
         <div class="content">
-          <p>Xin chào <strong>${data.contactName}</strong>,</p>
+          <p>Xin chào <strong>${safeContact}</strong>,</p>
           <p>Traveleke đã nhận được khoản thanh toán cho đơn đặt phòng của bạn. Trạng thái hiện tại: <strong>Đã thanh toán - Đang chờ khách sạn xác nhận</strong>.</p>
           <div style="background:#f8fafc; border-radius:10px; padding:16px; margin:20px 0;">
-            <div class="row"><span class="label">Mã đặt phòng:</span><span class="val">${data.bookingCode}</span></div>
+            <div class="row"><span class="label">Mã đặt phòng:</span><span class="val">${safeBookingCode}</span></div>
             <div class="row"><span class="label">Số tiền:</span><span class="val" style="color:#0284c7;">${formattedAmount} VND</span></div>
-            <div class="row"><span class="label">Mã giao dịch VNPay:</span><span class="val">${data.vnpTransactionNo}</span></div>
-            <div class="row"><span class="label">Thời gian nhận phòng:</span><span class="val">${new Date(data.checkInAt).toLocaleString('vi-VN')}</span></div>
-            <div class="row"><span class="label">Thời gian trả phòng:</span><span class="val">${new Date(data.checkOutAt).toLocaleString('vi-VN')}</span></div>
+            <div class="row"><span class="label">Mã giao dịch VNPay:</span><span class="val">${safeTxnNo}</span></div>
+            <div class="row"><span class="label">Thời gian nhận phòng:</span><span class="val">${escapeHtml(new Date(data.checkInAt).toLocaleString('vi-VN'))}</span></div>
+            <div class="row"><span class="label">Thời gian trả phòng:</span><span class="val">${escapeHtml(new Date(data.checkOutAt).toLocaleString('vi-VN'))}</span></div>
           </div>
           <p style="font-size:13px; color:#64748b;">Khách sạn sẽ hoàn tất tiếp nhận phòng và gửi thông báo xác nhận tới bạn sớm nhất.</p>
         </div>
@@ -227,6 +290,8 @@ export class MailService {
       'MAIL_FROM',
       '"Traveleke" <dangquangminhdn76@gmail.com>',
     );
+    const safeContact = escapeHtml(data.contactName);
+    const safeBookingCode = escapeHtml(data.bookingCode);
 
     const htmlContent = `
     <!DOCTYPE html>
@@ -234,9 +299,9 @@ export class MailService {
     <body>
       <div style="max-width:600px; margin:20px auto; font-family:sans-serif; background:#fff; border-radius:12px; border:1px solid #e2e8f0; padding:24px;">
         <h2 style="color:#16a34a; margin-top:0;">🎉 Khách Sạn Đã Xác Nhận Đơn Đặt Phòng</h2>
-        <p>Xin chào <strong>${data.contactName}</strong>,</p>
-        <p>Đơn đặt phòng <strong>#${data.bookingCode}</strong> của bạn đã được khách sạn xác nhận giữ chỗ hoàn tất!</p>
-        <p>Thời gian check-in: <strong>${new Date(data.checkInAt).toLocaleString('vi-VN')}</strong></p>
+        <p>Xin chào <strong>${safeContact}</strong>,</p>
+        <p>Đơn đặt phòng <strong>#${safeBookingCode}</strong> của bạn đã được khách sạn xác nhận giữ chỗ hoàn tất!</p>
+        <p>Thời gian check-in: <strong>${escapeHtml(new Date(data.checkInAt).toLocaleString('vi-VN'))}</strong></p>
         <p>Chúc bạn có một chuyến đi tuyệt vời cùng Traveleke!</p>
       </div>
     </body>
@@ -271,11 +336,13 @@ export class MailService {
       'MAIL_FROM',
       '"Traveleke" <dangquangminhdn76@gmail.com>',
     );
+    const safeContact = escapeHtml(data.contactName);
+    const safeBookingCode = escapeHtml(data.bookingCode);
 
     const htmlContent = `
     <div style="font-family:sans-serif; padding:20px;">
-      <h3>Đơn đặt phòng #${data.bookingCode} đã hết hạn thanh toán</h3>
-      <p>Xin chào ${data.contactName}, đơn hàng #${data.bookingCode} đã hết thời gian thanh toán 15 phút. Nếu vẫn có nhu cầu đặt phòng, vui lòng truy cập Traveleke để tiến hành đặt lại.</p>
+      <h3>Đơn đặt phòng #${safeBookingCode} đã hết hạn thanh toán</h3>
+      <p>Xin chào ${safeContact}, đơn hàng #${safeBookingCode} đã hết thời gian thanh toán 20 phút. Bạn có thể mở trang Lịch sử đặt phòng trên Traveleke để bấm "Thanh toán lại" bất cứ lúc nào khi phòng còn trống.</p>
     </div>
     `;
 
@@ -287,7 +354,7 @@ export class MailService {
         html: htmlContent,
       });
       return true;
-    } catch (err: any) {
+    } catch {
       return false;
     }
   }
@@ -307,11 +374,14 @@ export class MailService {
       'MAIL_FROM',
       '"Traveleke" <dangquangminhdn76@gmail.com>',
     );
+    const safeContact = escapeHtml(data.contactName);
+    const safeBookingCode = escapeHtml(data.bookingCode);
+    const safeAmount = escapeHtml(Number(data.refundAmount).toLocaleString('vi-VN'));
 
     const htmlContent = `
     <div style="font-family:sans-serif; padding:20px;">
-      <h3>Hoàn tiền thành công cho đơn đặt phòng #${data.bookingCode}</h3>
-      <p>Xin chào ${data.contactName}, số tiền ${Number(data.refundAmount).toLocaleString('vi-VN')} VND đã được thực hiện lệnh hoàn tiền về phương thức thanh toán ban đầu của bạn.</p>
+      <h3>Hoàn tiền thành công cho đơn đặt phòng #${safeBookingCode}</h3>
+      <p>Xin chào ${safeContact}, số tiền ${safeAmount} VND đã được thực hiện lệnh hoàn tiền về phương thức thanh toán ban đầu của bạn.</p>
     </div>
     `;
 
@@ -323,7 +393,52 @@ export class MailService {
         html: htmlContent,
       });
       return true;
-    } catch (err: any) {
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Gửi email thông báo sắp kết thúc thời gian lưu trú / chuẩn bị thủ tục trả phòng (Check-out Reminder)
+   */
+  async sendCheckoutReminderEmail(
+    to: string,
+    data: {
+      bookingCode: string;
+      contactName: string;
+      hotelName?: string;
+      checkOutAt: string | Date;
+    },
+  ): Promise<boolean> {
+    if (!to) return false;
+    const from = this.configService.get<string>(
+      'MAIL_FROM',
+      '"Traveleke" <dangquangminhdn76@gmail.com>',
+    );
+    const safeContact = escapeHtml(data.contactName || 'Quý khách');
+    const safeBookingCode = escapeHtml(data.bookingCode);
+    const safeHotel = escapeHtml(data.hotelName || 'Khách sạn');
+    const safeCheckOut = escapeHtml(new Date(data.checkOutAt).toLocaleString('vi-VN'));
+
+    const htmlContent = `
+    <div style="max-width:600px; margin:20px auto; font-family:sans-serif; background:#fff; border-radius:12px; border:1px solid #e2e8f0; padding:24px;">
+      <h2 style="color:#1E4752; margin-top:0;">⏰ Thông Báo Sắp Đến Giờ Trả Phòng</h2>
+      <p>Xin chào <strong>${safeContact}</strong>,</p>
+      <p>Kỳ lưu trú của bạn tại <strong>${safeHotel}</strong> (Mã đơn: <strong>#${safeBookingCode}</strong>) sắp kết thúc vào lúc <strong>${safeCheckOut}</strong>.</p>
+      <p>Quý khách vui lòng kiểm tra tư trang hành lý và liên hệ quầy Lễ tân để được hỗ trợ hoàn tất thủ tục trả phòng nhanh chóng.</p>
+      <p>Traveleke cảm ơn quý khách và hẹn gặp lại!</p>
+    </div>
+    `;
+
+    try {
+      await this.transporter.sendMail({
+        from,
+        to,
+        subject: `⏰ [Traveleke] Nhắc lịch trả phòng đơn #${data.bookingCode}`,
+        html: htmlContent,
+      });
+      return true;
+    } catch {
       return false;
     }
   }

@@ -1,18 +1,39 @@
 import { Type } from 'class-transformer';
 
 import {
+  IsArray,
   IsDateString,
   IsEmail,
   IsInt,
+  IsNotEmpty,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
+
+export class CreateBookingSelectedServiceDto {
+  @IsString()
+  @IsNotEmpty()
+  serviceId!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  quantity!: number;
+}
 
 export class CreateBookingDto {
   @IsString()
+  @IsNotEmpty()
   roomId!: string;
+
+  @IsOptional()
+  @IsString()
+  hotelId?: string;
 
   @IsOptional()
   @IsString()
@@ -28,6 +49,24 @@ export class CreateBookingDto {
   @IsInt()
   @Min(1)
   totalGuests!: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  adultsCount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  childrenCount?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CreateBookingSelectedServiceDto)
+  selectedServices?: CreateBookingSelectedServiceDto[];
 
   @Type(() => Number)
   @IsInt()
@@ -56,5 +95,18 @@ export class CreateBookingDto {
   @IsString()
   @MaxLength(100)
   idempotencyKey?: string;
+
+  @IsOptional()
+  @IsString()
+  quoteId?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  quoteVersion?: number;
+
+  @IsOptional()
+  @IsString()
+  priceHash?: string;
 }
 

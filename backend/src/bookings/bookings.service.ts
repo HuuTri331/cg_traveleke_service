@@ -77,8 +77,8 @@ import {
  * Key = trạng thái hiện tại, Value = danh sách trạng thái có thể chuyển sang.
  */
 const VALID_STATUS_TRANSITIONS: Record<string, string[]> = {
-  // Đơn chưa thanh toán có thể chuyển sang PENDING (khi IPN), hết hạn, xem xét hoặc hủy đơn chưa trả tiền
-  PAYMENT_PENDING: ['PENDING', 'PAYMENT_EXPIRED', 'PAYMENT_REVIEW', 'CANCELLED'],
+  // Đơn chưa thanh toán có thể chuyển sang PENDING (khi IPN), hết hạn, thất bại thanh toán, xem xét hoặc hủy đơn chưa trả tiền
+  PAYMENT_PENDING: ['PENDING', 'PAYMENT_EXPIRED', 'PAYMENT_FAILED', 'PAYMENT_REVIEW', 'CANCELLED'],
   // Đơn đã thanh toán (PENDING, CONFIRMED): KHÔNG được hủy trực tiếp bằng updateStatus()
   // Việc hủy và hoàn tiền BẮT BUỘC phải qua quy trình CancellationsService.reviewRequest(APPROVE)
   PENDING: ['CONFIRMED', 'NO_SHOW'],
@@ -87,8 +87,9 @@ const VALID_STATUS_TRANSITIONS: Record<string, string[]> = {
   CHECKED_IN: ['COMPLETED'],
   CLOSED_NO_SHOW: [],
   PAYMENT_REVIEW: [],
-  // Các trạng thái cuối: REJECTED, COMPLETED, CANCELLED, PAYMENT_EXPIRED → không chuyển tiếp được
-  PAYMENT_EXPIRED: [],
+  // PAYMENT_EXPIRED / PAYMENT_FAILED được mở lại qua PaymentAttemptService.retryPayment()
+  PAYMENT_EXPIRED: ['PAYMENT_PENDING', 'CANCELLED'],
+  PAYMENT_FAILED: ['PAYMENT_PENDING', 'CANCELLED'],
   REJECTED: [],
   COMPLETED: [],
   CANCELLED: [],
@@ -147,11 +148,13 @@ export class BookingsService {
   // TẠO BOOKING (Khách hàng)
   // ============================================================
 
-  async create(dto: CreateBookingDto, clientIp = '127.0.0.1') {
-    if (this.paymentsService && dto.userId) {
+  async create(dto: CreateBookingDto, clientIp = '127.0.0.1', authenticatedUserId?: string) {
+    const authoritativeUserId = authenticatedUserId || dto.userId;
+    if (this.paymentsService && authoritativeUserId) {
+      dto.userId = authoritativeUserId;
       const session = await this.paymentsService.createCheckoutSession(
         dto,
-        dto.userId,
+        authoritativeUserId,
         clientIp,
       );
       return {
@@ -388,11 +391,98 @@ export class BookingsService {
     const canReassign =
       [BookingStatus.PENDING, BookingStatus.CONFIRMED, BookingStatus.NO_SHOW, BookingStatus.CHECKED_IN].includes(bookingData.status);
 
+    // Kiểm tra người nhận ủy quyền ACTIVE (B) nếu lễ tân gốc (A) đang vắng mặt
+    const [activeGrantRow] = await this.dataSource
+      .query(
+        `SELECT g.delegate_staff_id AS delegateId, u_del.full_name AS delegateName
+         FROM booking_coverage_grants g
+         JOIN users u_del ON u_del.id = g.delegate_staff_id
+         WHERE g.booking_id = ? AND g.status = 'ACTIVE' AND g.start_at <= NOW() AND g.end_at > NOW()
+         ORDER BY g.id DESC LIMIT 1`,
+        [id],
+      )
+      .catch(() => []);
+
+    const isCoveredByDelegate = Boolean(activeGrantRow?.delegateId && activeGrantRow?.delegateName);
+    const hasPrimaryOwner = Boolean(bookingData.handledBy && bookingData.handledByName);
+    const responsibleContact = isCoveredByDelegate
+      ? {
+          publicName: activeGrantRow.delegateName,
+          roleLabel: 'Lễ tân hỗ trợ trực ca',
+          supportGroup: bookingData.hotelName ? `Quầy Lễ tân ${bookingData.hotelName}` : 'Bộ phận Lễ tân & CSKH',
+          contactChannel: 'IN_APP_CHAT',
+          status: 'AVAILABLE',
+          isDelegatedCoverage: true,
+        }
+      : hasPrimaryOwner
+        ? {
+            publicName: bookingData.handledByName,
+            roleLabel: 'Lễ tân phụ trách đơn',
+            supportGroup: bookingData.hotelName ? `Quầy Lễ tân ${bookingData.hotelName}` : 'Bộ phận Lễ tân & CSKH',
+            contactChannel: 'IN_APP_CHAT',
+            status: 'AVAILABLE',
+            isDelegatedCoverage: false,
+          }
+        : null;
+
+    // Lấy bản chụp dịch vụ đi kèm (booking_service_snapshots) và yêu cầu dịch vụ (service_requests) bất biến theo hóa đơn
+    const serviceSnapshots = await this.dataSource
+      .query(
+        `SELECT
+           bss.id,
+           bss.service_id AS serviceId,
+           bss.service_name AS serviceName,
+           bss.service_type AS serviceType,
+           bss.category_name AS categoryName,
+           bss.unit,
+           bss.base_price AS basePrice,
+           bss.is_complimentary AS isComplimentary,
+           bss.quota_included AS quotaIncluded,
+           bss.status,
+           bss.note,
+           bss.created_at AS createdAt
+         FROM booking_service_snapshots bss
+         WHERE bss.booking_id = ?
+         ORDER BY bss.id ASC`,
+        [id],
+      )
+      .catch(() => []);
+
+    const serviceRequests = await this.dataSource
+      .query(
+        `SELECT
+           sr.id,
+           sr.service_id AS serviceId,
+           sr.service_name AS serviceName,
+           sr.unit_price AS unitPrice,
+           sr.quantity,
+           sr.total_price AS totalPrice,
+           sr.status,
+           sr.note,
+           sr.created_at AS createdAt
+         FROM service_requests sr
+         WHERE sr.booking_id = ?
+         ORDER BY sr.id ASC`,
+        [id],
+      )
+      .catch(() => []);
+
+    const sanitizedData =
+      user?.role === 'CUSTOMER'
+        ? {
+            ...bookingData,
+            handledByEmail: null,
+          }
+        : bookingData;
+
     return {
       data: {
-        ...bookingData,
+        ...sanitizedData,
         canReassign,
+        responsibleContact,
         statusLogs,
+        serviceSnapshots,
+        serviceRequests,
       },
     };
   }
@@ -906,6 +996,36 @@ export class BookingsService {
       `,
       params,
     );
+
+    // Chuẩn hóa các đơn PAYMENT_PENDING đã thất bại hoặc quá thời hạn 20 phút ngay khi khách mở Lịch sử đơn hàng
+    const nowTs = Date.now();
+    for (const row of bookings || []) {
+      if (row.status === BookingStatus.PAYMENT_PENDING && row.paymentStatus === 'FAILED') {
+        row.status = BookingStatus.PAYMENT_FAILED;
+        continue;
+      }
+      const isPendingUnpaid =
+        row.status === BookingStatus.PAYMENT_PENDING &&
+        row.paymentStatus !== 'PAID' &&
+        row.paymentStatus !== 'PAID_REQUIRES_REVIEW';
+      const cutoffStr = row.gatewayExpireAt || row.holdExpiresAt;
+      if (isPendingUnpaid && cutoffStr && new Date(cutoffStr).getTime() <= nowTs) {
+        if (this.paymentsService && typeof this.paymentsService.getPaymentStatus === 'function') {
+          try {
+            const synced = await this.paymentsService.getPaymentStatus(String(row.id), String(userId));
+            row.status = synced.bookingStatus;
+            row.paymentStatus = synced.paymentStatus;
+            row.holdStatus = synced.holdStatus;
+          } catch {
+            row.status = BookingStatus.PAYMENT_EXPIRED;
+            row.paymentStatus = 'EXPIRED';
+          }
+        } else {
+          row.status = BookingStatus.PAYMENT_EXPIRED;
+          row.paymentStatus = 'EXPIRED';
+        }
+      }
+    }
 
     // P2-02: Bổ sung responsibleContact hiển thị lễ tân hiện hành đang phụ trách (ưu tiên B nếu có grant ACTIVE), không lộ email/lý do nghỉ nội bộ
     const enrichedBookings = (bookings || []).map((row: any) => {

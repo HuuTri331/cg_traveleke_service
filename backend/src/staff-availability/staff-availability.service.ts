@@ -606,7 +606,16 @@ export class StaffAvailabilityService {
         status: 'ACTIVE',
       },
     });
-    return !!staff;
+    if (staff) return true;
+    const legacyManager = await this.hotelStaffRepo.findOne({
+      where: {
+        hotelId,
+        staffUserId,
+        staffRole: 'QUAN_LY',
+        status: 'ACTIVE',
+      },
+    });
+    return !!legacyManager;
   }
 
   /**

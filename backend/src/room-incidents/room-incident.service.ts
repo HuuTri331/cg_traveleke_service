@@ -110,77 +110,112 @@ export class RoomIncidentService {
     if (!incident) throw new NotFoundException(`Room incident #${incidentId} không tồn tại.`);
     await this.verifyOperator(incident.bookingId, actor);
 
+    if (typeof this.dataSource?.query === 'function') {
+      if (dto.proposedRoomTypeId) {
+        const roomRows = await this.dataSource.query(
+          `SELECT id, hotel_id AS hotelId FROM rooms WHERE id = ? LIMIT 1`,
+          [dto.proposedRoomTypeId],
+        );
+        if (
+          Array.isArray(roomRows) &&
+          roomRows.length > 0 &&
+          roomRows[0]?.hotelId !== undefined &&
+          String(roomRows[0].hotelId) !== String(incident.hotelId)
+        ) {
+          throw new ForbiddenException(
+            'CROSS_HOTEL_ROOM_FORBIDDEN: Loại phòng đề xuất không thuộc khách sạn của đơn đặt phòng.',
+          );
+        }
+      }
+      if (dto.proposedUnitId) {
+        const unitRows = await this.dataSource.query(
+          `SELECT id, hotel_id AS hotelId FROM room_units WHERE id = ? LIMIT 1`,
+          [dto.proposedUnitId],
+        );
+        if (
+          Array.isArray(unitRows) &&
+          unitRows.length > 0 &&
+          unitRows[0]?.hotelId !== undefined &&
+          String(unitRows[0].hotelId) !== String(incident.hotelId)
+        ) {
+          throw new ForbiddenException(
+            'CROSS_HOTEL_UNIT_FORBIDDEN: Phòng vật lý đề xuất không thuộc khách sạn của đơn đặt phòng.',
+          );
+        }
+      }
+    }
+
     const requiresManager =
       dto.resolutionType === RoomIncidentResolutionType.COMPLIMENTARY_UPGRADE ||
       dto.resolutionType === RoomIncidentResolutionType.RELOCATION ||
       Number(dto.compensationVnd || 0) > 0;
-    const managerId = dto.approvedByManagerId?.trim();
-    if (requiresManager && !managerId && !dto.approvalRequestId && actor.role !== 'ADMIN') {
-      throw new ForbiddenException('Phương án nâng hạng miễn phí hoặc bồi thường bắt buộc có Quản lý phê duyệt.');
+    const approvalReqId = dto.approvalRequestId?.trim();
+    if (requiresManager && !approvalReqId && actor.role !== 'ADMIN') {
+      throw new ForbiddenException(
+        'INVALID_MANAGER_APPROVAL: Phương án nâng hạng miễn phí hoặc bồi thường bắt buộc có quyết định phê duyệt thật (approvalRequestId) từ Quản lý khách sạn, không chấp nhận chỉ gửi approvedByManagerId.',
+      );
     }
 
-    let verifiedManagerId: string | null = managerId || null;
+    let verifiedManagerId: string | null = actor.role === 'ADMIN' ? String(actor.id) : null;
     if (requiresManager && actor.role !== 'ADMIN' && typeof this.dataSource?.query === 'function') {
-      if (dto.approvalRequestId) {
-        const [app] = await this.dataSource.query(
-          `SELECT id, hotel_id AS hotelId, booking_id AS bookingId, reviewed_by AS reviewedBy, status
-           FROM approval_requests WHERE id = ? LIMIT 1`,
-          [dto.approvalRequestId],
+      const [app] = await this.dataSource.query(
+        `SELECT id, hotel_id AS hotelId, booking_id AS bookingId, requested_by AS requestedBy,
+                reviewed_by AS reviewedBy, amount, status
+         FROM approval_requests WHERE id = ? LIMIT 1`,
+        [approvalReqId],
+      );
+      const compAmt = Math.round(Number(dto.compensationVnd || 0));
+      const appAmt = Math.round(Number(app?.amount || 0));
+      if (
+        !app ||
+        app.status !== 'APPROVED' ||
+        String(app.hotelId) !== String(incident.hotelId) ||
+        !app.bookingId ||
+        String(app.bookingId) !== String(incident.bookingId) ||
+        !app.reviewedBy ||
+        String(app.reviewedBy) === String(actor.id) ||
+        (app.requestedBy && String(app.requestedBy) === String(app.reviewedBy)) ||
+        (compAmt > 0 && app.amount !== undefined && appAmt !== compAmt)
+      ) {
+        throw new ForbiddenException(
+          'INVALID_MANAGER_APPROVAL: Quyết định phê duyệt phương án sự cố không hợp lệ, không khớp booking/số tiền hoặc vi phạm Maker-Checker.',
         );
-        if (
-          !app ||
-          app.status !== 'APPROVED' ||
-          String(app.hotelId) !== String(incident.hotelId) ||
-          (app.bookingId && String(app.bookingId) !== String(incident.bookingId)) ||
-          !app.reviewedBy
-        ) {
-          throw new ForbiddenException(
-            'INVALID_MANAGER_APPROVAL: Quyết định phê duyệt phương án sự cố không hợp lệ hoặc không thuộc booking này.',
-          );
-        }
-        verifiedManagerId = String(app.reviewedBy);
-      } else if (managerId) {
-        const mgrRows = await this.dataSource.query(
-          `SELECT hs.staff_user_id AS managerId
-           FROM hotel_staff hs
-           INNER JOIN users u ON u.id = hs.staff_user_id
-           WHERE hs.hotel_id = ? AND hs.staff_user_id = ? AND hs.staff_role = 'MANAGER'
-             AND hs.status = 'ACTIVE' AND u.status = 'ACTIVE' AND u.deleted_at IS NULL
-           LIMIT 1`,
-          [incident.hotelId, managerId],
-        );
-        if (!Array.isArray(mgrRows) || mgrRows.length === 0) {
-          throw new ForbiddenException(
-            'INVALID_MANAGER_APPROVAL: Người phê duyệt bồi thường/nâng hạng không phải là Quản lý (MANAGER) đang hoạt động tại khách sạn này.',
-          );
-        }
-        verifiedManagerId = String(mgrRows[0].managerId);
       }
+      verifiedManagerId = String(app.reviewedBy);
     }
 
-    const prev = incident.status;
-    incident.status = RoomIncidentStatus.OPTION_PROPOSED;
-    incident.resolutionType = dto.resolutionType;
-    incident.proposedUnitId = dto.proposedUnitId || null;
-    incident.proposedRoomTypeId = dto.proposedRoomTypeId || null;
-    incident.compensationVnd = Number(dto.compensationVnd || 0);
-    incident.managerUserId = verifiedManagerId;
-    incident.version += 1;
-    const saved = await this.incidentRepo.save(incident);
+    const persistOption = async (em?: any) => {
+      const incRepo = em?.getRepository ? em.getRepository(RoomIncident) : this.incidentRepo;
+      const actRepo = em?.getRepository ? em.getRepository(IncidentAction) : this.actionRepo;
+      const prev = incident.status;
+      incident.status = RoomIncidentStatus.OPTION_PROPOSED;
+      incident.resolutionType = dto.resolutionType;
+      incident.proposedUnitId = dto.proposedUnitId || null;
+      incident.proposedRoomTypeId = dto.proposedRoomTypeId || null;
+      incident.compensationVnd = Number(dto.compensationVnd || 0);
+      incident.managerUserId = verifiedManagerId;
+      incident.version += 1;
+      const saved = await incRepo.save(incident);
 
-    await this.actionRepo.save(
-      this.actionRepo.create({
-        incidentId: String(saved.id),
-        actionType: 'OPTION_PROPOSED',
-        fromStatus: prev,
-        toStatus: saved.status,
-        actorId: String(actor.id),
-        payloadJson: dto as any,
-        note: dto.note || null,
-        commandId: dto.commandId || null,
-      }),
-    );
-    return saved;
+      await actRepo.save(
+        actRepo.create({
+          incidentId: String(saved.id),
+          actionType: 'OPTION_PROPOSED',
+          fromStatus: prev,
+          toStatus: saved.status,
+          actorId: String(actor.id),
+          payloadJson: dto as any,
+          note: dto.note || null,
+          commandId: dto.commandId || null,
+        }),
+      );
+      return saved;
+    };
+
+    if (typeof this.dataSource?.transaction === 'function') {
+      return this.dataSource.transaction(async (em) => persistOption(em));
+    }
+    return persistOption();
   }
 
   async resolveIncident(
@@ -190,7 +225,17 @@ export class RoomIncidentService {
   ): Promise<RoomIncident> {
     const incident = await this.incidentRepo.findOne({ where: { id: String(incidentId) } });
     if (!incident) throw new NotFoundException(`Room incident #${incidentId} không tồn tại.`);
-    await this.verifyOperator(incident.bookingId, actor);
+    const booking = await this.dataSource.getRepository(Booking).findOne({
+      where: { id: String(incident.bookingId) },
+    });
+    if (!booking) throw new NotFoundException(`Booking #${incident.bookingId} không tồn tại.`);
+    if (String(actor?.role || '').toUpperCase() === 'CUSTOMER') {
+      if (String(booking.userId) !== String(actor.id)) {
+        throw new ForbiddenException('Khách hàng không có quyền xác nhận phương án sự cố của đơn đặt phòng khác.');
+      }
+    } else {
+      await assertBookingOperator(this.dataSource.manager, booking, actor, 'ROOM_INCIDENT');
+    }
 
     const prev = incident.status;
     incident.status = dto.customerAccepted ? RoomIncidentStatus.RESOLVED : RoomIncidentStatus.CUSTOMER_REJECTED;

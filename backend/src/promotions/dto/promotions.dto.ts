@@ -2,6 +2,7 @@ import {
   IsArray,
   IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsNumber,
@@ -28,6 +29,10 @@ export class IncludedQuotaItemDto {
 
 export class PackageConfigDto {
   @IsOptional()
+  @IsIn(['ROOM_RENTAL', 'ROOM_SERVICE'])
+  promotionKind?: 'ROOM_RENTAL' | 'ROOM_SERVICE';
+
+  @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => IncludedQuotaItemDto)
@@ -43,6 +48,31 @@ export class PackageConfigDto {
   @IsArray()
   @IsString({ each: true })
   allocatedRoomIds?: string[];
+
+  @IsOptional()
+  @IsIn(['ALL_ROOMS', 'SELECTED_ROOMS'])
+  roomSelectionMode?: 'ALL_ROOMS' | 'SELECTED_ROOMS';
+
+  @IsOptional()
+  @IsBoolean()
+  applyRoomDiscount?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  applyServiceDiscount?: boolean;
+
+  @IsOptional()
+  @IsIn(['NONE', 'ALL_ROOM_SERVICES', 'SELECTED_ROOM_SERVICES'])
+  serviceSelectionMode?: 'NONE' | 'ALL_ROOM_SERVICES' | 'SELECTED_ROOM_SERVICES';
+
+  @IsOptional()
+  @IsEnum(PromotionDiscountType)
+  serviceDiscountType?: PromotionDiscountType;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  serviceDiscountValue?: number;
 }
 
 export class CreatePromotionCampaignDto {
@@ -50,14 +80,25 @@ export class CreatePromotionCampaignDto {
   @IsString() @IsNotEmpty() code!: string;
   @IsString() @IsNotEmpty() name!: string;
   @IsString() @IsOptional() description?: string;
+  @IsIn(['ROOM_RENTAL', 'ROOM_SERVICE']) @IsOptional() promotionKind?: 'ROOM_RENTAL' | 'ROOM_SERVICE';
   @IsEnum(PromotionCampaignType) @IsOptional() campaignType?: PromotionCampaignType;
   @IsEnum(ChargeComponentType) @IsOptional() chargeComponentType?: ChargeComponentType;
   @IsEnum(PromotionTargetScope) @IsOptional() targetScope?: PromotionTargetScope;
+  @IsIn(['ALL_ROOMS', 'SELECTED_ROOMS']) @IsOptional() roomSelectionMode?: 'ALL_ROOMS' | 'SELECTED_ROOMS';
+  @IsBoolean() @IsOptional() applyRoomDiscount?: boolean;
+  @IsBoolean() @IsOptional() applyServiceDiscount?: boolean;
+  @IsIn(['NONE', 'ALL_ROOM_SERVICES', 'SELECTED_ROOM_SERVICES'])
+  @IsOptional()
+  serviceSelectionMode?: 'NONE' | 'ALL_ROOM_SERVICES' | 'SELECTED_ROOM_SERVICES';
+  @IsEnum(PromotionDiscountType) @IsOptional() serviceDiscountType?: PromotionDiscountType;
+  @IsNumber() @Min(0) @IsOptional() serviceDiscountValue?: number;
   @IsArray() @IsString({ each: true }) @IsOptional() targetRoomIds?: string[];
   @IsArray() @IsString({ each: true }) @IsOptional() targetServiceIds?: string[];
   @IsString() @IsNotEmpty() stayStartDate!: string;
   @IsString() @IsOptional() stayEndExclusiveDate?: string;
   @IsString() @IsOptional() stayEndDate?: string;
+  @IsString() @IsOptional() bookableStartAt?: string;
+  @IsString() @IsOptional() bookableEndAt?: string;
   @IsInt() @Min(0) @Max(24) @IsOptional() serviceStartHour?: number;
   @IsInt() @Min(0) @Max(24) @IsOptional() serviceEndHour?: number;
   @IsEnum(PromotionDiscountType) @IsOptional() discountType?: PromotionDiscountType;
@@ -80,12 +121,77 @@ export class CreatePromotionCampaignDto {
   packageConfig?: PackageConfigDto;
 }
 
+export class UpdatePromotionCampaignDto {
+  @IsString() @IsOptional() code?: string;
+  @IsString() @IsOptional() name?: string;
+  @IsString() @IsOptional() description?: string;
+  @IsIn(['ROOM_RENTAL', 'ROOM_SERVICE']) @IsOptional() promotionKind?: 'ROOM_RENTAL' | 'ROOM_SERVICE';
+  @IsEnum(PromotionCampaignType) @IsOptional() campaignType?: PromotionCampaignType;
+  @IsEnum(ChargeComponentType) @IsOptional() chargeComponentType?: ChargeComponentType;
+  @IsEnum(PromotionTargetScope) @IsOptional() targetScope?: PromotionTargetScope;
+  @IsIn(['ALL_ROOMS', 'SELECTED_ROOMS']) @IsOptional() roomSelectionMode?: 'ALL_ROOMS' | 'SELECTED_ROOMS';
+  @IsBoolean() @IsOptional() applyRoomDiscount?: boolean;
+  @IsBoolean() @IsOptional() applyServiceDiscount?: boolean;
+  @IsIn(['NONE', 'ALL_ROOM_SERVICES', 'SELECTED_ROOM_SERVICES'])
+  @IsOptional()
+  serviceSelectionMode?: 'NONE' | 'ALL_ROOM_SERVICES' | 'SELECTED_ROOM_SERVICES';
+  @IsEnum(PromotionDiscountType) @IsOptional() serviceDiscountType?: PromotionDiscountType;
+  @IsNumber() @Min(0) @IsOptional() serviceDiscountValue?: number;
+  @IsArray() @IsString({ each: true }) @IsOptional() targetRoomIds?: string[];
+  @IsArray() @IsString({ each: true }) @IsOptional() targetServiceIds?: string[];
+  @IsString() @IsOptional() stayStartDate?: string;
+  @IsString() @IsOptional() stayEndExclusiveDate?: string;
+  @IsString() @IsOptional() stayEndDate?: string;
+  @IsString() @IsOptional() bookableStartAt?: string | null;
+  @IsString() @IsOptional() bookableEndAt?: string | null;
+  @IsInt() @Min(0) @Max(24) @IsOptional() serviceStartHour?: number | null;
+  @IsInt() @Min(0) @Max(24) @IsOptional() serviceEndHour?: number | null;
+  @IsEnum(PromotionDiscountType) @IsOptional() discountType?: PromotionDiscountType;
+  @IsNumber() @Min(0) @IsOptional() discountValue?: number;
+  @IsNumber() @Min(0) @IsOptional() floorPrice?: number;
+  @IsNumber() @Min(0) @IsOptional() maxDiscountPerNight?: number | null;
+  @IsNumber() @Min(0) @IsOptional() maxDiscountPerBooking?: number | null;
+  @IsInt() @Min(1) @IsOptional() minNights?: number;
+  @IsInt() @Min(1) @IsOptional() minRooms?: number;
+  @IsInt() @Min(1) @IsOptional() minGuests?: number;
+  @IsNumber() @Min(0) @IsOptional() minOrderAmount?: number;
+  @IsEnum(BenefitKind) @IsOptional() benefitKind?: BenefitKind;
+  @IsBoolean() @IsOptional() existingBookingsEligible?: boolean;
+  @IsBoolean() @IsOptional() retroactiveMode?: boolean;
+  @IsNumber() @Min(0) @IsOptional() budgetTotal?: number | null;
+  @IsInt() @Min(1) @IsOptional() maxRedemptions?: number | null;
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => PackageConfigDto)
+  packageConfig?: PackageConfigDto;
+}
+
+export class SelectedServiceLineInputDto {
+  @IsString()
+  @IsNotEmpty()
+  serviceId!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  quantity!: number;
+}
+
 export class CalculateQuoteDto {
   @IsString() @IsNotEmpty() roomId!: string;
+  @IsString() @IsOptional() hotelId?: string;
   @IsString() @IsNotEmpty() checkInAt!: string;
   @IsString() @IsNotEmpty() checkOutAt!: string;
-  @IsNumber() @Min(1) @IsOptional() roomCount?: number;
-  @IsNumber() @Min(1) @IsOptional() totalGuests?: number;
+  @Type(() => Number) @IsNumber() @Min(1) @IsOptional() roomCount?: number;
+  @Type(() => Number) @IsNumber() @Min(1) @IsOptional() totalGuests?: number;
+  @Type(() => Number) @IsInt() @Min(1) @IsOptional() adultsCount?: number;
+  @Type(() => Number) @IsInt() @Min(0) @IsOptional() childrenCount?: number;
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => SelectedServiceLineInputDto)
+  selectedServices?: SelectedServiceLineInputDto[];
 }
 
 export class AcceptConsentDto {

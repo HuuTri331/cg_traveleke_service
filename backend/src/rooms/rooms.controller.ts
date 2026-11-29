@@ -20,7 +20,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { User } from '../users/entities/user.entity';
-import { createMulterOptions } from '../hotels/upload-image.config';
+import { assertValidImageMagicBytes, createMulterOptions } from '../hotels/upload-image.config';
 
 import { AddRoomImageDto } from './dto/add-room-image.dto';
 import { CreateRoomDto } from './dto/create-room.dto';
@@ -166,6 +166,10 @@ export class RoomsController {
       throw new BadRequestException('Vui lòng đính kèm ít nhất 1 file ảnh.');
     }
 
+    for (const file of files) {
+      assertValidImageMagicBytes(file.path || file.buffer);
+    }
+
     const dtos: AddRoomImageDto[] = files.map((file, index) => ({
       imageUrl: `/uploads/rooms/${file.filename}`,
       caption: caption ?? file.originalname,
@@ -222,8 +226,21 @@ export class RoomsController {
 
   @Delete(':id/images/:imageId')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  deleteImage(@Param('id') id: string, @Param('imageId') imageId: string) {
+  @Roles('ADMIN', 'EMPLOYEE')
+  async deleteImage(
+    @Param('id') id: string,
+    @Param('imageId') imageId: string,
+    @CurrentUser() user?: User,
+  ) {
+    if (user && user.role === 'EMPLOYEE') {
+      const room = await this.roomsService.findOne(id);
+      const isManager = await this.roomsService.isHotelManager(user.id, room.hotelId);
+      if (!isManager) {
+        throw new ForbiddenException(
+          'Chỉ Quản lý khách sạn (MANAGER) hoặc Quản trị viên mới có quyền xóa ảnh phòng của khách sạn này.',
+        );
+      }
+    }
     return this.roomsService.deleteImage(id, imageId);
   }
 }

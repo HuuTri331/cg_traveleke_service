@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -114,7 +115,7 @@ export class StaffSkillsService {
       throw new NotFoundException(`Kỹ năng #${dto.skillId} không tồn tại`);
 
     if (dto.level < 1 || dto.level > 5) {
-      throw new Error('Level kỹ năng phải từ 1 đến 5');
+      throw new BadRequestException('Level kỹ năng phải từ 1 đến 5');
     }
 
     // Tìm bản ghi cũ nếu có (upsert)
@@ -123,10 +124,34 @@ export class StaffSkillsService {
     });
 
     if (existing) {
+      const levelChanged = Number(existing.level) !== Number(dto.level);
+      const yearsChanged =
+        dto.yearsExp !== undefined &&
+        Number(existing.yearsExp ?? 0) !== Number(dto.yearsExp ?? 0);
+      const certChanged =
+        dto.certificate !== undefined &&
+        (existing.certificate ?? null) !== (dto.certificate ?? null);
+      const expiryChanged =
+        (dto as any).certificateExpiry !== undefined &&
+        String(existing.certificateExpiry ?? '') !== String((dto as any).certificateExpiry ?? '');
+
       existing.level = dto.level;
       if (dto.yearsExp !== undefined) existing.yearsExp = dto.yearsExp;
       if (dto.certificate !== undefined) existing.certificate = dto.certificate;
+      if ((dto as any).certificateExpiry !== undefined) {
+        existing.certificateExpiry = (dto as any).certificateExpiry
+          ? new Date((dto as any).certificateExpiry)
+          : null;
+      }
       if (dto.note !== undefined) existing.note = dto.note;
+
+      // Vấn đề 09 (Section 21): Khi thay đổi các trường năng lực trọng yếu (level, kinh nghiệm, chứng chỉ, hạn chứng chỉ),
+      // bắt buộc hủy trạng thái xác minh cũ (verifiedBy / verifiedAt) để Quản lý thẩm định lại phiên bản mới.
+      if (levelChanged || yearsChanged || certChanged || expiryChanged) {
+        existing.verifiedBy = null;
+        existing.verifiedAt = null;
+      }
+
       return this.staffSkillRepo.save(existing);
     }
 
@@ -356,6 +381,14 @@ export class StaffSkillsService {
     });
 
     if (existing) {
+      const levelChanged = existing.level !== dto.level;
+      const certChanged =
+        dto.certificate !== undefined &&
+        (existing.certificate ?? null) !== (dto.certificate ?? null);
+      const expiryChanged =
+        dto.certificateExpiry !== undefined &&
+        String(existing.certificateExpiry ?? '') !== String(dto.certificateExpiry ?? '');
+
       existing.languageName = dto.languageName;
       existing.level = dto.level;
       if (dto.certificate !== undefined)
@@ -364,6 +397,10 @@ export class StaffSkillsService {
         existing.certificateExpiry = dto.certificateExpiry
           ? new Date(dto.certificateExpiry)
           : null;
+      if (levelChanged || certChanged || expiryChanged) {
+        existing.verifiedBy = null;
+        existing.verifiedAt = null;
+      }
       return this.languageSkillRepo.save(existing);
     }
 

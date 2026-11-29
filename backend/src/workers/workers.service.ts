@@ -108,7 +108,28 @@ export class WorkersService {
                 bookingCode: payload.bookingCode,
                 status: 'FAILED',
                 userId: payload.userId,
+                hotelId: payload.hotelId,
               });
+              break;
+
+            case 'booking.checkout_reminder':
+              this.realtimeGateway.emitCheckoutReminder({
+                bookingId: String(payload.bookingId),
+                bookingCode: String(payload.bookingCode),
+                hotelId: String(payload.hotelId),
+                hotelName: payload.hotelName,
+                userId: payload.userId ? String(payload.userId) : undefined,
+                targetStaffId: payload.targetStaffId ? String(payload.targetStaffId) : null,
+                checkOutAt: payload.checkOutAt,
+              });
+              if (payload.contactEmail) {
+                await this.mailService.sendCheckoutReminderEmail(payload.contactEmail, {
+                  bookingCode: String(payload.bookingCode),
+                  contactName: String(payload.contactName || 'Quý khách'),
+                  hotelName: payload.hotelName,
+                  checkOutAt: payload.checkOutAt,
+                });
+              }
               break;
 
             case 'booking.payment_expired':
@@ -470,7 +491,7 @@ export class WorkersService {
       // 1. Release hold
       await this.inventoryService.releaseHold(
         bookingId,
-        'Hết thời hạn thanh toán 15 phút (Hard Expiry)',
+        'Hết thời hạn thanh toán 20 phút (Hard Expiry)',
         manager,
       );
 
@@ -591,14 +612,15 @@ export class WorkersService {
   }
 
   /**
-   * 4. ĐỊNH KỲ RÀ SOÁT VÀ PHÂN CÔNG BÙ CHO CÁC BOOKING PAID CHƯA ĐƯỢC GIAO (Mỗi 5 phút)
+   * 4. ĐỊNH KỲ RÀ SOÁT PHÂN CÔNG BÙ & TỰ ĐỘNG ĐIỀU PHỐI LỄ TÂN THAY THẾ KHI LỄ TÂN GỐC VẮNG MẶT (Mỗi 5 phút)
    */
   @Interval(300000)
   async handlePeriodicAssignmentRepair() {
     try {
       await this.bookingAssignmentService.repairUnassignedPaidBookings();
+      await this.bookingAssignmentService.ensureAutomaticAbsenceCoverage();
     } catch (err: any) {
-      this.logger.error(`[Worker] Lỗi rà soát phân công bù: ${err.message}`);
+      this.logger.error(`[Worker] Lỗi rà soát phân công bù / thay thế vắng mặt: ${err.message}`);
     }
   }
 }

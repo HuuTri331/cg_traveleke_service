@@ -127,18 +127,60 @@ export function createMulterOptions(subDir: 'hotels' | 'rooms') {
 }
 
 export function deletePhysicalFile(imageUrl?: string | null): void {
-  if (!imageUrl || !imageUrl.startsWith('/uploads/')) {
+  if (!imageUrl || typeof imageUrl !== 'string' || !imageUrl.startsWith('/uploads/')) {
+    return;
+  }
+
+  if (imageUrl.includes('\0') || imageUrl.includes('..')) {
+    console.warn(`[Storage] Blocked suspicious file deletion path: ${imageUrl}`);
     return;
   }
 
   const normalizedPath = imageUrl.startsWith('/')
     ? imageUrl.slice(1)
     : imageUrl;
-  const absolutePath = path.join(process.cwd(), normalizedPath);
+
+  const allowedHotelsDir = path.resolve(process.cwd(), 'uploads', 'hotels');
+  const allowedRoomsDir = path.resolve(process.cwd(), 'uploads', 'rooms');
+  const allowedAvatarsDir = path.resolve(process.cwd(), 'uploads', 'avatars');
+  const absolutePath = path.resolve(process.cwd(), normalizedPath);
+
+  const isInsideAllowedDir =
+    absolutePath.startsWith(allowedHotelsDir + path.sep) ||
+    absolutePath.startsWith(allowedRoomsDir + path.sep) ||
+    absolutePath.startsWith(allowedAvatarsDir + path.sep);
+
+  if (!isInsideAllowedDir) {
+    console.warn(`[Storage] Blocked out-of-scope file deletion path: ${absolutePath}`);
+    return;
+  }
 
   try {
     if (fs.existsSync(absolutePath)) {
-      fs.unlinkSync(absolutePath);
+      const stat = fs.lstatSync(absolutePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        console.warn(`[Storage] Blocked non-regular/symlink file deletion: ${absolutePath}`);
+        return;
+      }
+      const realTarget = fs.realpathSync(absolutePath);
+      const realHotelsDir = fs.existsSync(allowedHotelsDir)
+        ? fs.realpathSync(allowedHotelsDir)
+        : allowedHotelsDir;
+      const realRoomsDir = fs.existsSync(allowedRoomsDir)
+        ? fs.realpathSync(allowedRoomsDir)
+        : allowedRoomsDir;
+      const realAvatarsDir = fs.existsSync(allowedAvatarsDir)
+        ? fs.realpathSync(allowedAvatarsDir)
+        : allowedAvatarsDir;
+      if (
+        !realTarget.startsWith(realHotelsDir + path.sep) &&
+        !realTarget.startsWith(realRoomsDir + path.sep) &&
+        !realTarget.startsWith(realAvatarsDir + path.sep)
+      ) {
+        console.warn(`[Storage] Blocked symlink escape deletion: ${realTarget}`);
+        return;
+      }
+      fs.unlinkSync(realTarget);
     }
   } catch (err: unknown) {
     console.warn(

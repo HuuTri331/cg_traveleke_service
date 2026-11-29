@@ -32,6 +32,7 @@ export class PresenceSchedulerService {
       await this.processEligibleNoShows();
       await this.processExpiredNoShows();
       await this.processOverdueUnmarkedArrivals();
+      await this.processUpcomingCheckoutReminders();
     } catch (error: any) {
       this.logger.error(`Error in PresenceSchedulerService: ${error?.message}`, error?.stack);
     } finally {
@@ -123,6 +124,34 @@ export class PresenceSchedulerService {
       } catch (err: any) {
         this.logger.warn(
           `Failed to close expired No-Show for booking #${booking.bookingCode}: ${err?.message}`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Quét các đơn CHECKED_IN gần sát giờ trả phòng (trong vòng 4 giờ trước checkOutAt)
+   * để tự động gửi thông báo nhắc cho cả lễ tân phụ trách (hoặc người thay thế B) và khách hàng.
+   */
+  async processUpcomingCheckoutReminders(): Promise<void> {
+    const now = new Date();
+    const horizon = new Date(now.getTime() + 4 * 60 * 60 * 1000);
+
+    const upcomingCheckouts = await this.bookingRepo
+      .createQueryBuilder('b')
+      .where('b.status = :checkedIn', { checkedIn: BookingStatus.CHECKED_IN })
+      .andWhere('b.checkOutAt > :now', { now })
+      .andWhere('b.checkOutAt <= :horizon', { horizon })
+      .orderBy('b.checkOutAt', 'ASC')
+      .take(50)
+      .getMany();
+
+    for (const booking of upcomingCheckouts) {
+      try {
+        await this.presenceService.sendNearCheckoutReminderIfEligible(booking.id, 240);
+      } catch (err: any) {
+        this.logger.warn(
+          `Failed to send checkout reminder for booking #${booking.bookingCode}: ${err?.message}`,
         );
       }
     }

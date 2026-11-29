@@ -83,64 +83,80 @@ export class PrecheckinService {
     },
   ): Promise<PrecheckinSubmission> {
     const tokenHash = this.hashToken(opaqueToken || '');
-    const tokenRow = await this.tokenRepo.findOne({ where: { tokenHash } });
-    if (!tokenRow || tokenRow.revokedAt) {
-      throw new ForbiddenException('PRECHECKIN_TOKEN_INVALID: Mã liên kết Pre-check-in không hợp lệ hoặc đã bị thu hồi.');
-    }
-    if (tokenRow.usedAt) {
-      throw new ConflictException(
-        'PRECHECKIN_TOKEN_ALREADY_USED: Mã liên kết Pre-check-in chỉ được phép sử dụng 1 lần.',
-      );
-    }
-    if (new Date(tokenRow.expiresAt).getTime() <= Date.now()) {
-      throw new ForbiddenException('PRECHECKIN_TOKEN_EXPIRED: Mã liên kết Pre-check-in đã hết hạn.');
-    }
+    const executeSubmit = async (em?: any) => {
+      const tRepo = em?.getRepository ? em.getRepository(PrecheckinToken) : this.tokenRepo;
+      const sRepo = em?.getRepository ? em.getRepository(PrecheckinSubmission) : this.submissionRepo;
+      const bRepo = em?.getRepository ? em.getRepository(Booking) : this.dataSource.getRepository(Booking);
 
-    const booking = await this.dataSource.getRepository(Booking).findOne({
-      where: { id: String(tokenRow.bookingId) },
-    });
-    if (!booking) throw new NotFoundException('Booking không tồn tại.');
-
-    let parsedEta: Date | undefined;
-    if (dto.eta !== undefined && dto.eta !== null) {
-      parsedEta = new Date(dto.eta);
-      if (Number.isNaN(parsedEta.getTime())) {
-        throw new BadRequestException('INVALID_ETA: Thời gian dự kiến đến (ETA) không hợp lệ.');
-      }
-      if (parsedEta.getTime() >= new Date(booking.checkOutAt).getTime()) {
-        throw new BadRequestException('ETA_AFTER_CHECKOUT: Giờ dự kiến đến (ETA) không được sau thời điểm trả phòng.');
-      }
-    }
-
-    let sub = await this.submissionRepo.findOne({ where: { bookingId: String(booking.id) } });
-    if (sub && sub.status === 'REVIEWED') {
-      throw new ConflictException(
-        'PRECHECKIN_ALREADY_REVIEWED: Hồ sơ Pre-check-in đã được Lễ tân phê duyệt, không thể ghi đè bằng liên kết cũ.',
-      );
-    }
-    if (!sub) {
-      sub = this.submissionRepo.create({
-        bookingId: String(booking.id),
-        hotelId: String(booking.hotelId),
-        currentVersion: 1,
+      const tokenRow = await tRepo.findOne({
+        where: { tokenHash },
+        ...(em ? { lock: { mode: 'pessimistic_write' } } : {}),
       });
-    } else {
-      sub.currentVersion += 1;
+      if (!tokenRow || tokenRow.revokedAt) {
+        throw new ForbiddenException('PRECHECKIN_TOKEN_INVALID: Mã liên kết Pre-check-in không hợp lệ hoặc đã bị thu hồi.');
+      }
+      if (tokenRow.usedAt) {
+        throw new ConflictException(
+          'PRECHECKIN_TOKEN_ALREADY_USED: Mã liên kết Pre-check-in chỉ được phép sử dụng 1 lần.',
+        );
+      }
+      if (new Date(tokenRow.expiresAt).getTime() <= Date.now()) {
+        throw new ForbiddenException('PRECHECKIN_TOKEN_EXPIRED: Mã liên kết Pre-check-in đã hết hạn.');
+      }
+
+      const booking = await bRepo.findOne({
+        where: { id: String(tokenRow.bookingId) },
+      });
+      if (!booking) throw new NotFoundException('Booking không tồn tại.');
+
+      let parsedEta: Date | undefined;
+      if (dto.eta !== undefined && dto.eta !== null) {
+        parsedEta = new Date(dto.eta);
+        if (Number.isNaN(parsedEta.getTime())) {
+          throw new BadRequestException('INVALID_ETA: Thời gian dự kiến đến (ETA) không hợp lệ.');
+        }
+        if (parsedEta.getTime() >= new Date(booking.checkOutAt).getTime()) {
+          throw new BadRequestException('ETA_AFTER_CHECKOUT: Giờ dự kiến đến (ETA) không được sau thời điểm trả phòng.');
+        }
+      }
+
+      let sub = await sRepo.findOne({ where: { bookingId: String(booking.id) } });
+      if (sub && sub.status === 'REVIEWED') {
+        throw new ConflictException(
+          'PRECHECKIN_ALREADY_REVIEWED: Hồ sơ Pre-check-in đã được Lễ tân phê duyệt, không thể ghi đè bằng liên kết cũ.',
+        );
+      }
+      if (!sub) {
+        sub = sRepo.create({
+          bookingId: String(booking.id),
+          hotelId: String(booking.hotelId),
+          currentVersion: 1,
+        });
+      } else {
+        sub.currentVersion += 1;
+      }
+
+      sub.status = 'SUBMITTED';
+      sub.eta = parsedEta ?? sub.eta;
+      sub.arrivalTransport = dto.arrivalTransport ?? sub.arrivalTransport;
+      sub.bedPreference = dto.bedPreference ?? sub.bedPreference;
+      sub.specialRequests = dto.specialRequests ?? sub.specialRequests;
+      sub.guestDataMinimalJson = dto.guestDataMinimal ?? sub.guestDataMinimalJson;
+      sub.submittedAt = new Date();
+      sub.commandId = dto.commandId || null;
+
+      // Lưu submission TRƯỚC hoặc trong cùng transaction với việc đánh dấu usedAt,
+      // đảm bảo nếu lưu submission thất bại thì token không bị mất hiệu lực oan.
+      const savedSub = await sRepo.save(sub);
+      tokenRow.usedAt = new Date();
+      await tRepo.save(tokenRow);
+      return savedSub;
+    };
+
+    if (typeof this.dataSource?.transaction === 'function') {
+      return this.dataSource.transaction(async (em) => executeSubmit(em));
     }
-
-    sub.status = 'SUBMITTED';
-    sub.eta = parsedEta ?? sub.eta;
-    sub.arrivalTransport = dto.arrivalTransport ?? sub.arrivalTransport;
-    sub.bedPreference = dto.bedPreference ?? sub.bedPreference;
-    sub.specialRequests = dto.specialRequests ?? sub.specialRequests;
-    sub.guestDataMinimalJson = dto.guestDataMinimal ?? sub.guestDataMinimalJson;
-    sub.submittedAt = new Date();
-    sub.commandId = dto.commandId || null;
-
-    tokenRow.usedAt = new Date();
-    await this.tokenRepo.save(tokenRow);
-
-    return this.submissionRepo.save(sub);
+    return executeSubmit();
   }
 
   async reviewPrecheckin(

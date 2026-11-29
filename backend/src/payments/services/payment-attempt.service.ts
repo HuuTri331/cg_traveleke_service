@@ -7,16 +7,36 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import {
   PaymentTransaction,
   PaymentTransactionStatus,
 } from '../entities/payment-transaction.entity';
 import { Booking, BookingStatus } from '../../bookings/entities/booking.entity';
 import { BookingRoom } from '../../bookings/entities/booking-room.entity';
+import { BookingStatusLog } from '../../bookings/entities/booking-status-log.entity';
 import { VnpayService } from '../vnpay.service';
 import { InventoryService } from '../../inventory/inventory.service';
 import { runWithDeadlockRetry } from '../../common/database/transaction-retry.helper';
+import { BookingPriceQuote } from '../../promotions/entities/booking-price-quote.entity';
+import {
+  PromotionCampaign,
+  PromotionCampaignStatus,
+} from '../../promotions/entities/promotion-campaign.entity';
+import {
+  hasRemainingCampaignBudget,
+  wasOrderCreatedBeforeCampaignEnd,
+} from '../../promotions/promotion-engine';
+
+const ALREADY_PAID_OR_POST_PAY_STATUSES: BookingStatus[] = [
+  BookingStatus.PENDING,
+  BookingStatus.CONFIRMED,
+  BookingStatus.CHECKED_IN,
+  BookingStatus.COMPLETED,
+  BookingStatus.NO_SHOW,
+  BookingStatus.CLOSED_NO_SHOW,
+  BookingStatus.PAYMENT_REVIEW,
+];
 
 @Injectable()
 export class PaymentAttemptService {
@@ -88,20 +108,24 @@ export class PaymentAttemptService {
     if (!booking) {
       throw new NotFoundException('Không tìm thấy đơn đặt phòng.');
     }
-    if (booking.userId !== userId) {
-      throw new ForbiddenException('Bạn không có quyền thao tác trên đơn này.');
+    if (String(booking.userId) !== String(userId)) {
+      throw new ForbiddenException('Bạn không có quyền thao tác thanh toán trên đơn đặt phòng của người khác.');
     }
-    if (
-      booking.status === BookingStatus.CONFIRMED ||
-      booking.status === BookingStatus.PENDING
-    ) {
-      throw new BadRequestException('Đơn hàng này đã được thanh toán thành công.');
+    if (ALREADY_PAID_OR_POST_PAY_STATUSES.includes(booking.status)) {
+      throw new ConflictException(
+        `ORDER_ALREADY_PAID: Đơn đặt phòng ${booking.bookingCode} đã được thanh toán hoàn tất. Quý khách không thể mở thanh toán thêm lần nữa — vui lòng chờ bộ phận Lễ tân phân công nhân sự và hỗ trợ nhận phòng theo ngày hẹn.`,
+      );
     }
     if (
       booking.status === BookingStatus.CANCELLED ||
       booking.status === BookingStatus.REJECTED
     ) {
-      throw new BadRequestException('Đơn hàng đã bị hủy, không thể thanh toán lại.');
+      throw new BadRequestException('Đơn đặt phòng này đã bị hủy hoặc từ chối, không thể thanh toán lại.');
+    }
+    if (booking.checkOutAt && new Date(booking.checkOutAt) <= new Date()) {
+      throw new BadRequestException(
+        'Kỳ lưu trú của đơn đặt phòng này đã qua thời điểm trả phòng, không thể mở lại thanh toán. Vui lòng tạo đơn đặt phòng mới.',
+      );
     }
 
     // PHASE A: Kiểm tra nhanh trong short DB transaction
@@ -111,10 +135,40 @@ export class PaymentAttemptService {
         const paymentRepo = manager.getRepository(PaymentTransaction);
 
         // Khóa booking row
-        await manager.getRepository(Booking).findOne({
+        const lockedBooking = await manager.getRepository(Booking).findOne({
           where: { id: bookingId },
           lock: { mode: 'pessimistic_write' },
         });
+
+        if (!lockedBooking) {
+          throw new NotFoundException('Không tìm thấy đơn đặt phòng.');
+        }
+        if (ALREADY_PAID_OR_POST_PAY_STATUSES.includes(lockedBooking.status)) {
+          throw new ConflictException(
+            `ORDER_ALREADY_PAID: Đơn đặt phòng ${lockedBooking.bookingCode} đã được thanh toán hoàn tất, không thể thanh toán lặp lại.`,
+          );
+        }
+        if (
+          lockedBooking.status === BookingStatus.CANCELLED ||
+          lockedBooking.status === BookingStatus.REJECTED
+        ) {
+          throw new BadRequestException('Đơn đặt phòng đã bị hủy, không thể thanh toán lại.');
+        }
+
+        const existingPaidTx = await paymentRepo.findOne({
+          where: {
+            bookingId,
+            status: In([
+              PaymentTransactionStatus.PAID,
+              PaymentTransactionStatus.PAID_REQUIRES_REVIEW,
+            ]),
+          },
+        });
+        if (existingPaidTx) {
+          throw new ConflictException(
+            `ORDER_ALREADY_PAID: Hệ thống ghi nhận giao dịch ${existingPaidTx.txnRef} của đơn ${lockedBooking.bookingCode} đã thanh toán thành công. Không cho phép thanh toán lần hai.`,
+          );
+        }
 
         const latestAttempt = await paymentRepo.findOne({
           where: { bookingId },
@@ -124,8 +178,9 @@ export class PaymentAttemptService {
 
         const now = new Date();
 
-        // 1. Nếu có attempt đang PENDING và chưa hết hạn gateway: Reuse attempt hiện tại!
+        // 1. Nếu có attempt đang PENDING và chưa hết hạn gateway: Reuse attempt hiện tại (cho phép khách quay lại trang thanh toán tiếp tục)!
         if (
+          lockedBooking.status === BookingStatus.PAYMENT_PENDING &&
           latestAttempt &&
           latestAttempt.status === PaymentTransactionStatus.PENDING &&
           latestAttempt.gatewayExpireAt &&
@@ -228,24 +283,47 @@ export class PaymentAttemptService {
       }
     }
 
-    // PHASE C: Short DB transaction - Đánh dấu EXPIRED, reacquire hold và tạo attempt mới
+    // PHASE C: Short DB transaction - Đánh dấu EXPIRED lượt cũ, reacquire hold, khôi phục PAYMENT_PENDING và mở lượt thanh toán mới
     return await runWithDeadlockRetry(
       this.dataSource,
       async (manager: EntityManager) => {
         const paymentRepo = manager.getRepository(PaymentTransaction);
+        const bookingRepoTx = manager.getRepository(Booking);
 
         // Khóa booking row
-        const currentBooking = await manager.getRepository(Booking).findOne({
+        const currentBooking = await bookingRepoTx.findOne({
           where: { id: bookingId },
           lock: { mode: 'pessimistic_write' },
         });
 
+        if (!currentBooking) {
+          throw new NotFoundException('Không tìm thấy đơn đặt phòng.');
+        }
+
+        if (ALREADY_PAID_OR_POST_PAY_STATUSES.includes(currentBooking.status)) {
+          throw new ConflictException(
+            `ORDER_ALREADY_PAID: Đơn hàng ${currentBooking.bookingCode} đã được thanh toán thành công, không thể mở lượt thanh toán mới.`,
+          );
+        }
         if (
-          currentBooking?.status === BookingStatus.CONFIRMED ||
-          currentBooking?.status === BookingStatus.PENDING
+          currentBooking.status === BookingStatus.CANCELLED ||
+          currentBooking.status === BookingStatus.REJECTED
         ) {
-          throw new BadRequestException(
-            'Đơn hàng này đã được thanh toán thành công.',
+          throw new BadRequestException('Đơn đặt phòng đã bị hủy, không thể thanh toán lại.');
+        }
+
+        const existingPaidTx = await paymentRepo.findOne({
+          where: {
+            bookingId,
+            status: In([
+              PaymentTransactionStatus.PAID,
+              PaymentTransactionStatus.PAID_REQUIRES_REVIEW,
+            ]),
+          },
+        });
+        if (existingPaidTx) {
+          throw new ConflictException(
+            `ORDER_ALREADY_PAID: Giao dịch ${existingPaidTx.txnRef} đã hoàn tất thanh toán trước đó.`,
           );
         }
 
@@ -265,32 +343,115 @@ export class PaymentAttemptService {
           await paymentRepo.save(latestAttempt);
         }
 
-        // Tái sử dụng hoặc reacquire lại hold trên CÙNG 1 ROW (không insert duplicate hold)
+        // Tái sử dụng hoặc reacquire lại hold trên CÙNG 1 ROW (kiểm tra phòng trống FOR UPDATE, không insert duplicate hold)
         const hold = await this.inventoryService.reuseOrReacquireHold(
-          booking.id,
+          currentBooking.id,
           manager,
         );
+
+        // Nếu BookingPriceQuote trước đó bị chuyển sang EXPIRED khi hết hạn, kiểm tra & đặt giữ lại ngân sách khuyến mãi
+        if (typeof manager.getRepository === 'function') {
+          const quoteRepo = manager.getRepository(BookingPriceQuote);
+          const campRepo = manager.getRepository(PromotionCampaign);
+          if (quoteRepo && typeof quoteRepo.findOne === 'function') {
+            const expiredQuote = await quoteRepo.findOne({
+              where: { bookingId: currentBooking.id, status: 'EXPIRED' },
+            });
+            if (expiredQuote) {
+              const orderLockedMoment = new Date(
+                expiredQuote.confirmedAt || currentBooking.createdAt || 0,
+              );
+              if (campRepo && typeof campRepo.findOne === 'function') {
+                for (const applied of expiredQuote.appliedCampaigns || []) {
+                  const camp = await campRepo.findOne({
+                    where: { id: applied.campaignId },
+                    lock: { mode: 'pessimistic_write' },
+                  });
+                  const disc = Math.max(0, Math.round(Number(applied.discountAmount || 0)));
+                  const isCancelledCampaign =
+                    !camp ||
+                    [
+                      PromotionCampaignStatus.CANCELLED_BEFORE_START,
+                      PromotionCampaignStatus.CANCELLED_WITH_REMEDIATION,
+                      PromotionCampaignStatus.REJECTED,
+                    ].includes(camp.status);
+                  const submittedInTimeBeforeEnd = camp
+                    ? wasOrderCreatedBeforeCampaignEnd(camp, orderLockedMoment)
+                    : false;
+                  const statusEligibleForLockedOrder =
+                    camp &&
+                    (camp.status === PromotionCampaignStatus.ACTIVE ||
+                      (submittedInTimeBeforeEnd &&
+                        [PromotionCampaignStatus.ENDED, PromotionCampaignStatus.PAUSED].includes(
+                          camp.status,
+                        )));
+
+                  if (
+                    isCancelledCampaign ||
+                    !statusEligibleForLockedOrder ||
+                    !hasRemainingCampaignBudget(camp!, disc)
+                  ) {
+                    throw new ConflictException(
+                      'PROMO_EXPIRED_ON_RETRY: Chương trình khuyến mãi trên đơn hàng cũ đã bị thu hồi hoặc hết ngân sách khả dụng. Vui lòng tạo đơn đặt phòng mới theo bảng giá hiện hành.',
+                    );
+                  }
+                  camp!.budgetReserved = Number(camp!.budgetReserved || 0) + disc;
+                  camp!.redemptionsCount = Number(camp!.redemptionsCount || 0) + 1;
+                  await campRepo.save(camp!);
+                }
+              }
+              expiredQuote.status = 'CONFIRMED';
+              expiredQuote.expiresAt = new Date(Date.now() + 20 * 60 * 1000);
+              await quoteRepo.save(expiredQuote);
+            }
+          }
+        }
 
         // Tạo attempt mới (chỉ khi latest attempt đã FAILED hoặc EXPIRED)
         const pastAttempts = await paymentRepo.count({
           where: { bookingId },
         });
         const newAttemptNo = pastAttempts + 1;
-        const newTxnRef = `${booking.bookingCode}-A${String(newAttemptNo).padStart(2, '0')}`;
+        const newTxnRef = `${currentBooking.bookingCode}-A${String(newAttemptNo).padStart(2, '0')}`;
+
+        // Khôi phục trạng thái đơn hàng từ PAYMENT_EXPIRED hoặc PAYMENT_FAILED về PAYMENT_PENDING cho lượt thanh toán mới
+        if (
+          currentBooking.status === BookingStatus.PAYMENT_EXPIRED ||
+          currentBooking.status === BookingStatus.PAYMENT_FAILED
+        ) {
+          const prevStatus = currentBooking.status;
+          currentBooking.status = BookingStatus.PAYMENT_PENDING;
+          await bookingRepoTx.save(currentBooking);
+
+          if (typeof manager.getRepository === 'function') {
+            const logRepo = manager.getRepository(BookingStatusLog);
+            if (logRepo && typeof logRepo.save === 'function' && typeof logRepo.create === 'function') {
+              await logRepo.save(
+                logRepo.create({
+                  bookingId: currentBooking.id,
+                  oldStatus: prevStatus,
+                  newStatus: BookingStatus.PAYMENT_PENDING,
+                  changedBy: userId,
+                  note: `Khách hàng mở lại lượt thanh toán mới (#${newTxnRef}) từ Lịch sử đặt phòng`,
+                }),
+              );
+            }
+          }
+        }
 
         const vnpayUrlData = this.vnpayService.buildPaymentUrl({
           txnRef: newTxnRef,
-          amount: Number(booking.estimatedTotal),
-          orderInfo: `Thanh toan lai don hang ${booking.bookingCode}`,
+          amount: Number(currentBooking.estimatedTotal),
+          orderInfo: `Thanh toan lai don hang ${currentBooking.bookingCode}`,
           ipAddr: clientIp,
         });
 
         const newPayment = paymentRepo.create({
-          bookingId: booking.id,
+          bookingId: currentBooking.id,
           provider: 'VNPAY',
           attemptNo: newAttemptNo,
           txnRef: newTxnRef,
-          amount: booking.estimatedTotal,
+          amount: currentBooking.estimatedTotal,
           currency: 'VND',
           status: PaymentTransactionStatus.PENDING,
           gatewayExpireAt: vnpayUrlData.paymentCutoffAt,
@@ -298,8 +459,8 @@ export class PaymentAttemptService {
         await paymentRepo.save(newPayment);
 
         return {
-          bookingId: booking.id,
-          bookingCode: booking.bookingCode,
+          bookingId: currentBooking.id,
+          bookingCode: currentBooking.bookingCode,
           attemptNo: newAttemptNo,
           txnRef: newTxnRef,
           paymentUrl: vnpayUrlData.paymentUrl,

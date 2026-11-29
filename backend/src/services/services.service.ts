@@ -38,7 +38,12 @@ import { GuestWorkService } from '../guest-work/guest-work.service';
 import { PromotionCampaign, PromotionCampaignStatus } from '../promotions/entities/promotion-campaign.entity';
 import { BenefitAccountStatus, BookingBenefitAccount } from '../promotions/entities/booking-benefit-account.entity';
 import { BenefitLedgerEntryType, BookingBenefitLedger } from '../promotions/entities/booking-benefit-ledger.entity';
-import { computeServiceItemPricing, hasRemainingCampaignBudget } from '../promotions/promotion-engine';
+import {
+  affectsServiceCharge,
+  computeServiceItemPricing,
+  hasCampaignEnded,
+  hasRemainingCampaignBudget,
+} from '../promotions/promotion-engine';
 import { computeServiceReceivableProjection } from '../promotions/service-receivable-projection';
 
 @Injectable()
@@ -98,7 +103,7 @@ export class ServicesService {
     hotelId: string | number,
   ): Promise<boolean> {
     const rows = await this.dataSource.query(
-      `SELECT id FROM hotel_staff WHERE staff_user_id = ? AND hotel_id = ? AND staff_role = 'MANAGER' AND status = 'ACTIVE' LIMIT 1`,
+      `SELECT id FROM hotel_staff WHERE staff_user_id = ? AND hotel_id = ? AND staff_role IN ('MANAGER', 'QUAN_LY') AND status = 'ACTIVE' LIMIT 1`,
       [userId, hotelId],
     );
     return Array.isArray(rows) && rows.length > 0;
@@ -140,11 +145,17 @@ export class ServicesService {
   async getAllRoomServices(
     hotelId?: number,
     categoryId?: number,
+    includeInactive = false,
   ): Promise<RoomService[]> {
     const qb = this.roomServiceRepo
       .createQueryBuilder('rs')
-      .leftJoinAndSelect('rs.category', 'cat')
-      .where('rs.status = :status', { status: 'ACTIVE' });
+      .leftJoinAndSelect('rs.category', 'cat');
+
+    if (!includeInactive) {
+      qb.where('rs.status = :status', { status: 'ACTIVE' });
+    } else {
+      qb.where('1 = 1');
+    }
 
     if (hotelId) {
       qb.andWhere('(rs.hotelId = :hotelId OR rs.hotelId IS NULL)', { hotelId });
@@ -192,19 +203,152 @@ export class ServicesService {
     return this.roomServiceRepo.save(svc);
   }
 
+  /**
+   * Kiểm tra ràng buộc chặt chẽ trước khi Khóa (INACTIVE) hoặc Xóa mềm dịch vụ phòng:
+   * 1. Tuyệt đối chặn nếu có bất kỳ đơn hàng nào đang sử dụng dịch vụ này mà chưa kết thúc (chưa qua thủ tục check-out trả phòng COMPLETED).
+   * 2. Tuyệt đối chặn nếu dịch vụ đang nằm trong chương trình giảm giá chưa kết thúc thời gian sự kiện.
+   * 3. Tuyệt đối không xóa cứng (NO HARD DELETE) một khi đã từng có hóa đơn hoàn thành hoặc chương trình giảm giá trong quá khứ.
+   */
+  async assertServiceCanBeLockedOrArchived(
+    svc: RoomService,
+    actionLabel: 'khóa' | 'xóa' | 'khóa hoặc xóa' = 'khóa hoặc xóa',
+  ): Promise<{ hasHistoricalUsage: boolean }> {
+    if (!this.dataSource || typeof this.dataSource.query !== 'function') {
+      return { hasHistoricalUsage: false };
+    }
+
+    const unfinishedReqRows = await this.dataSource.query(
+      `SELECT COUNT(DISTINCT b.id) AS cnt
+       FROM service_requests sr
+       INNER JOIN bookings b ON b.id = sr.booking_id
+       WHERE sr.service_id = ?
+         AND sr.status NOT IN ('CANCELLED', 'FAILED')
+         AND (
+           b.status IN ('PAYMENT_PENDING', 'PAYMENT_REVIEW', 'PENDING', 'CONFIRMED', 'CHECKED_IN', 'NO_SHOW')
+           OR sr.status IN ('PENDING_APPROVAL', 'PENDING', 'ACCEPTED', 'ASSIGNED', 'IN_PROGRESS')
+         )`,
+      [svc.id],
+    );
+
+    const unfinishedSnapRows = await this.dataSource.query(
+      `SELECT COUNT(DISTINCT b.id) AS cnt
+       FROM booking_service_snapshots bss
+       INNER JOIN bookings b ON b.id = bss.booking_id
+       WHERE bss.service_id = ?
+         AND bss.status = 'ACTIVE'
+         AND b.status IN ('PAYMENT_PENDING', 'PAYMENT_REVIEW', 'PENDING', 'CONFIRMED', 'CHECKED_IN', 'NO_SHOW')`,
+      [svc.id],
+    );
+
+    const unfinishedCount =
+      Number(unfinishedReqRows?.[0]?.cnt || 0) + Number(unfinishedSnapRows?.[0]?.cnt || 0);
+
+    if (unfinishedCount > 0) {
+      throw new ConflictException(
+        `Dịch vụ "${svc.name}" hiện đang có đơn hàng sử dụng dịch vụ vẫn chưa được kết thúc (chưa hoàn tất thủ tục check-out trả phòng) nên không thể ${actionLabel}!`,
+      );
+    }
+
+    const now = new Date();
+    let campaigns: PromotionCampaign[] = [];
+    if (typeof this.dataSource.getRepository === 'function') {
+      const promoRepo = this.dataSource.getRepository(PromotionCampaign);
+      if (promoRepo && typeof promoRepo.find === 'function') {
+        campaigns = await promoRepo.find(
+          svc.hotelId ? { where: { hotelId: String(svc.hotelId) } } : {},
+        );
+      }
+    }
+
+    const serviceAppliesToCampaign = (camp: PromotionCampaign): boolean => {
+      if (!affectsServiceCharge(camp)) return false;
+      if (
+        camp.targetScope === 'ALL_SERVICES' ||
+        camp.packageConfig?.serviceSelectionMode === 'ALL_ROOM_SERVICES'
+      ) {
+        return true;
+      }
+      const targetIds = Array.isArray(camp.targetServiceIds)
+        ? camp.targetServiceIds.map((id) => String(id))
+        : [];
+      return targetIds.includes(String(svc.id));
+    };
+
+    const nonTerminalStatuses = new Set([
+      'DRAFT',
+      'SUBMITTED',
+      'APPROVED',
+      'SCHEDULED',
+      'ACTIVE',
+      'PAUSED',
+    ]);
+
+    const activeOrUnendedPromos = campaigns.filter(
+      (c) =>
+        nonTerminalStatuses.has(String(c.status)) &&
+        !hasCampaignEnded(c, now) &&
+        serviceAppliesToCampaign(c),
+    );
+
+    if (activeOrUnendedPromos.length > 0) {
+      const promoNames = activeOrUnendedPromos.map((c) => c.name || c.code).join(', ');
+      throw new ConflictException(
+        `Dịch vụ "${svc.name}" đang được áp dụng trong chương trình giảm giá "${promoNames}" vẫn đang diễn ra / chưa kết thúc thời gian sự kiện nên không thể ${actionLabel}!`,
+      );
+    }
+
+    const pastReqRows = await this.dataSource.query(
+      `SELECT COUNT(*) AS cnt FROM service_requests WHERE service_id = ?`,
+      [svc.id],
+    );
+    const pastSnapRows = await this.dataSource.query(
+      `SELECT COUNT(*) AS cnt FROM booking_service_snapshots WHERE service_id = ?`,
+      [svc.id],
+    );
+    const pastPromosCount = campaigns.filter((c) => serviceAppliesToCampaign(c)).length;
+
+    const hasHistoricalUsage =
+      Number(pastReqRows?.[0]?.cnt || 0) > 0 ||
+      Number(pastSnapRows?.[0]?.cnt || 0) > 0 ||
+      pastPromosCount > 0;
+
+    return { hasHistoricalUsage };
+  }
+
   async updateRoomService(
     id: number,
     dto: UpdateRoomServiceDto,
   ): Promise<RoomService> {
     const svc = await this.getRoomServiceById(id);
+    if (dto.status === 'INACTIVE') {
+      await this.assertServiceCanBeLockedOrArchived(svc, 'khóa');
+    }
     Object.assign(svc, dto);
     return this.roomServiceRepo.save(svc);
   }
 
-  async deleteRoomService(id: number): Promise<{ message: string }> {
+  async deleteRoomService(id: number): Promise<{
+    lockedInsteadOfDeleted: boolean;
+    hadHistoricalUsage: boolean;
+    status: 'INACTIVE';
+    message: string;
+  }> {
     const svc = await this.getRoomServiceById(id);
-    await this.roomServiceRepo.remove(svc);
-    return { message: `Đã xoá dịch vụ "${svc.name}"` };
+    const { hasHistoricalUsage } = await this.assertServiceCanBeLockedOrArchived(svc, 'xóa');
+
+    // Tuyệt đối KHÔNG xóa cứng (NO HARD DELETE): chuyển dịch vụ sang trạng thái Khóa / Tạm ngưng (INACTIVE)
+    // để bảo toàn nguyên vẹn toàn bộ hóa đơn lịch sử hoàn thành và lịch sử chương trình giảm giá.
+    svc.status = 'INACTIVE';
+    await this.roomServiceRepo.save(svc);
+
+    return {
+      lockedInsteadOfDeleted: true,
+      hadHistoricalUsage: hasHistoricalUsage,
+      status: 'INACTIVE',
+      message: hasHistoricalUsage
+        ? `Dịch vụ "${svc.name}" đã từng được sử dụng trong đơn hàng hoàn thành / chương trình giảm giá trong quá khứ nên hệ thống không xóa cứng mà đã chuyển sang trạng thái Khóa (Tạm ngưng phục vụ) để bảo toàn toàn bộ thông tin hóa đơn lịch sử.`
+        : `Đã khóa / ngừng phục vụ dịch vụ "${svc.name}" an toàn (không xóa cứng).`,
+    };
   }
 
   // ============================================================
@@ -217,14 +361,17 @@ export class ServicesService {
     bookingId: number,
     user?: User,
   ): Promise<ServiceRequest[]> {
+    let isNonManagerEmployee = false;
+    let bookingHandledBy: string | null = null;
     if (user && user.role !== 'ADMIN') {
       const [booking] = await this.dataSource.query(
-        'SELECT id, user_id AS userId, hotel_id AS hotelId FROM bookings WHERE id = ? LIMIT 1',
+        'SELECT id, user_id AS userId, hotel_id AS hotelId, handled_by AS handledBy FROM bookings WHERE id = ? LIMIT 1',
         [bookingId],
       );
       if (!booking) {
         throw new NotFoundException(`Booking #${bookingId} không tồn tại`);
       }
+      bookingHandledBy = booking.handledBy !== undefined && booking.handledBy !== null ? String(booking.handledBy) : null;
       if (user.role === 'CUSTOMER' && String(booking.userId) !== String(user.id)) {
         throw new ForbiddenException(
           'Bạn không có quyền truy cập yêu cầu dịch vụ của booking này.',
@@ -232,13 +379,16 @@ export class ServicesService {
       }
       if (user.role === 'EMPLOYEE') {
         const [staff] = await this.dataSource.query(
-          'SELECT id FROM hotel_staff WHERE staff_user_id = ? AND hotel_id = ? AND status = "ACTIVE" LIMIT 1',
+          'SELECT id, staff_role AS staffRole FROM hotel_staff WHERE staff_user_id = ? AND hotel_id = ? AND status = "ACTIVE" LIMIT 1',
           [user.id, booking.hotelId],
         );
         if (!staff) {
           throw new ForbiddenException(
             'Bạn không có quyền quản lý dịch vụ tại khách sạn của booking này.',
           );
+        }
+        if (staff.staffRole && String(staff.staffRole) !== 'MANAGER') {
+          isNonManagerEmployee = true;
         }
       }
     }
@@ -248,7 +398,52 @@ export class ServicesService {
       relations: ['service', 'service.category'],
       order: { createdAt: 'DESC' },
     });
-    return this.enrichServiceRequestsWithSettlement(list);
+
+    if (user && user.role === 'EMPLOYEE' && isNonManagerEmployee) {
+      const isPrimaryHandler = bookingHandledBy !== null && String(bookingHandledBy) === String(user.id);
+      const isAssignedToAnyRequest = list.some(
+        (r) => r.assignedTo !== undefined && r.assignedTo !== null && String(r.assignedTo) === String(user.id),
+      );
+      if (!isPrimaryHandler && !isAssignedToAnyRequest && bookingHandledBy !== null) {
+        let hasActiveGrantOrTask = false;
+        if (typeof this.dataSource?.query === 'function') {
+          const grantRows = await this.dataSource
+            .query(
+              `SELECT id FROM booking_coverage_grants
+               WHERE booking_id = ? AND delegate_staff_id = ? AND status = 'ACTIVE' AND start_at <= NOW() AND end_at > NOW() LIMIT 1`,
+              [bookingId, user.id],
+            )
+            .catch(() => []);
+          const taskRows = await this.dataSource
+            .query(
+              `SELECT id FROM guest_work_tasks
+               WHERE booking_id = ? AND (assigned_staff_id = ? OR active_executor_id = ?) AND status IN ('ASSIGNED', 'ACCEPTED', 'IN_PROGRESS') LIMIT 1`,
+              [bookingId, user.id, user.id],
+            )
+            .catch(() => []);
+          hasActiveGrantOrTask =
+            (Array.isArray(grantRows) && grantRows.length > 0) ||
+            (Array.isArray(taskRows) && taskRows.length > 0);
+        }
+        if (!hasActiveGrantOrTask) {
+          throw new ForbiddenException(
+            'EMPLOYEE_NOT_ASSIGNED_TO_BOOKING: Nhân viên chỉ được xem yêu cầu dịch vụ của đơn đặt phòng đang phụ trách, được ủy quyền hoặc có nhiệm vụ được giao.',
+          );
+        }
+      }
+    }
+
+    const enriched = await this.enrichServiceRequestsWithSettlement(list);
+    if (user && user.role === 'CUSTOMER') {
+      return enriched.map((r) =>
+        Object.assign(r, {
+          recoveryAction: null,
+          recoveryCost: null,
+          assignedTo: null,
+        }),
+      );
+    }
+    return enriched;
   }
 
   // Lỗi 14: Nguồn sự thật thống nhất cho số tiền/suất đã cấn trừ và số tiền còn phải thu trên từng ServiceRequest
@@ -316,8 +511,25 @@ export class ServicesService {
     }
 
     if (actor && actor.role === 'EMPLOYEE') {
+      if (filters?.hotelId && typeof this.dataSource?.query === 'function') {
+        const [staff] = await this.dataSource.query(
+          'SELECT id FROM hotel_staff WHERE staff_user_id = ? AND hotel_id = ? AND status = "ACTIVE" LIMIT 1',
+          [actor.id, filters.hotelId],
+        );
+        if (!staff) {
+          throw new ForbiddenException(
+            'CROSS_HOTEL_FORBIDDEN: Bạn không thuộc nhân sự đang hoạt động tại khách sạn này.',
+          );
+        }
+      }
       qb.andWhere(
-        '(svc.hotelId IN (SELECT hotel_id FROM hotel_staff WHERE staff_user_id = :staffUserId AND status = "ACTIVE") OR b.hotel_id IN (SELECT hotel_id FROM hotel_staff WHERE staff_user_id = :staffUserId AND status = "ACTIVE"))',
+        `(svc.hotelId IN (SELECT hotel_id FROM hotel_staff WHERE staff_user_id = :staffUserId AND status = "ACTIVE") OR b.hotel_id IN (SELECT hotel_id FROM hotel_staff WHERE staff_user_id = :staffUserId AND status = "ACTIVE"))
+         AND (
+           EXISTS (SELECT 1 FROM hotel_staff hs_m WHERE hs_m.hotel_id = b.hotel_id AND hs_m.staff_user_id = :staffUserId AND hs_m.staff_role = "MANAGER" AND hs_m.status = "ACTIVE")
+           OR b.handled_by = :staffUserId
+           OR sr.assigned_to = :staffUserId
+           OR EXISTS (SELECT 1 FROM booking_coverage_grants bcg WHERE bcg.booking_id = b.id AND bcg.delegate_staff_id = :staffUserId AND bcg.status = "ACTIVE" AND bcg.start_at <= NOW() AND bcg.end_at > NOW())
+         )`,
         { staffUserId: actor.id },
       );
     }
@@ -389,8 +601,9 @@ export class ServicesService {
       if (Array.isArray(entitlementRows) && entitlementRows.length > 0) {
         const ent = entitlementRows[0];
         if (
-          (Number(ent.hasAnyTx) > 0 && Number(ent.hasPaidTx) === 0) ||
-          (Number(ent.hasAnyHold) > 0 && Number(ent.hasCommittedHold) === 0)
+          ent &&
+          (ent.hasPaidTx !== undefined || ent.hasCommittedHold !== undefined) &&
+          (Number(ent.hasPaidTx) === 0 || Number(ent.hasCommittedHold) === 0)
         ) {
           throw new ConflictException(
             'BOOKING_ENTITLEMENT_NOT_COMMITTED: Đơn đặt phòng trực tuyến chưa hoàn tất thanh toán PAID và giữ phòng COMMITTED.',
@@ -482,8 +695,23 @@ export class ServicesService {
         const activeCampaigns = await promoRepo.find({
           where: { hotelId: String(booking.hotelId), status: PromotionCampaignStatus.ACTIVE },
         });
+        let bookingRoomId: string | undefined = undefined;
+        if (
+          activeCampaigns.some((c) => c.packageConfig?.roomSelectionMode !== undefined) &&
+          typeof this.dataSource?.query === 'function'
+        ) {
+          const brRows = await this.dataSource
+            .query(`SELECT room_id AS roomId FROM booking_rooms WHERE booking_id = ? LIMIT 1`, [
+              booking.id,
+            ])
+            .catch(() => []);
+          if (Array.isArray(brRows) && brRows[0]?.roomId) {
+            bookingRoomId = String(brRows[0].roomId);
+          }
+        }
         const priced = computeServiceItemPricing({
           hotelId: String(booking.hotelId),
+          roomId: bookingRoomId,
           serviceId: String(dto.serviceId),
           baseUnitPrice: Number(service.basePrice),
           quantity,
@@ -503,6 +731,38 @@ export class ServicesService {
     const slaDueAt = new Date(scheduledAt.getTime() + slaMinutes * 60 * 1000);
 
     const saved = await this.dataSource.transaction(async (em) => {
+      // Rủi ro Mới D (Section 40): Kiểm tra và khóa suất phục vụ theo giờ (capacityPerHour) BÊN TRONG transaction
+      if (service.capacityPerHour && Number(service.capacityPerHour) > 0) {
+        const slotStart = new Date(scheduledAt);
+        slotStart.setMinutes(0, 0, 0);
+        const slotEnd = new Date(slotStart.getTime() + 3600000);
+        const capQueryFn =
+          typeof em?.query === 'function'
+            ? em.query.bind(em)
+            : typeof this.dataSource?.query === 'function'
+              ? this.dataSource.query.bind(this.dataSource)
+              : null;
+        if (capQueryFn) {
+          if (typeof em?.query === 'function') {
+            await em.query(`SELECT id FROM room_services WHERE id = ? FOR UPDATE`, [service.id]);
+          }
+          const capRows = await capQueryFn(
+            `SELECT COALESCE(SUM(quantity), 0) AS usedQty
+             FROM service_requests
+             WHERE service_id = ?
+               AND status NOT IN ('CANCELLED', 'FAILED')
+               AND scheduled_at >= ? AND scheduled_at < ?`,
+            [service.id, slotStart, slotEnd],
+          );
+          const usedQty = Array.isArray(capRows) && capRows[0] ? Number(capRows[0].usedQty || 0) : 0;
+          if (usedQty + quantity > Number(service.capacityPerHour)) {
+            throw new ConflictException(
+              `CAPACITY_EXCEEDED: Khung giờ phục vụ này chỉ còn ${Math.max(0, Number(service.capacityPerHour) - usedQty)} suất khả dụng.`,
+            );
+          }
+        }
+      }
+
       if (appliedServiceCampaignId && appliedServiceDiscount > 0 && typeof em.getRepository === 'function') {
         const campRepoTx = em.getRepository(PromotionCampaign);
         if (campRepoTx && typeof campRepoTx.findOne === 'function') {
@@ -549,11 +809,12 @@ export class ServicesService {
       return created;
     });
 
-    // Phát realtime notification tới Lễ tân
+    // Phát realtime notification tới Lễ tân của đúng khách sạn sở hữu booking (Vấn đề 01 / Section 13)
     try {
       this.realtimeGateway?.emitServiceRequested({
         id: saved.id,
         bookingId: saved.bookingId,
+        hotelId: booking.hotelId,
         serviceName: saved.serviceName,
         quantity: saved.quantity,
         totalPrice: Number(saved.totalPrice),
@@ -641,11 +902,26 @@ export class ServicesService {
             const activeCampaigns = await promoRepo.find({
               where: { hotelId: String(booking.hotelId), status: PromotionCampaignStatus.ACTIVE },
             });
+            let bookingRoomId: string | undefined = undefined;
+            if (
+              activeCampaigns.some(
+                (c: PromotionCampaign) => c.packageConfig?.roomSelectionMode !== undefined,
+              )
+            ) {
+              const brRows = await queryFn(
+                'SELECT room_id AS roomId FROM booking_rooms WHERE booking_id = ? LIMIT 1',
+                [req.bookingId],
+              ).catch(() => []);
+              if (Array.isArray(brRows) && brRows[0]?.roomId) {
+                bookingRoomId = String(brRows[0].roomId);
+              }
+            }
             const baseUnit = Number(req.unitPrice || req.service?.basePrice || 0);
             const qty = Number(req.quantity || 1);
             const oldDiscount = Math.max(0, Math.round(baseUnit * qty - oldTotalPrice));
             const repriced = computeServiceItemPricing({
               hotelId: String(booking.hotelId),
+              roomId: bookingRoomId,
               serviceId: String(req.serviceId),
               baseUnitPrice: baseUnit,
               quantity: qty,
@@ -955,7 +1231,7 @@ export class ServicesService {
            SET status = ?, version = version + 1
            WHERE source_table = 'service_requests' AND source_id = ?`,
           [mappedTaskStatus, String(req.id)],
-        ).catch(() => null);
+        );
       }
     }
   }
@@ -1317,8 +1593,16 @@ export class ServicesService {
       throw new ForbiddenException('hotelId truyền lên không khớp với khách sạn thực tế sở hữu đơn đặt phòng.');
     }
 
-    // Lỗi 07: Bắt buộc kiểm tra quyền của actor trên booking.hotelId và gán reportedBy từ JWT
-    if (actor && actor.role !== 'ADMIN') {
+    // Lỗi 07 & Vấn đề 13: Bắt buộc xác thực actor từ phiên đăng nhập (không cho phép thiếu actor hoặc tự khai reportedBy)
+    if (!actor?.id) {
+      throw new ForbiddenException(
+        'AUTH_ACTOR_REQUIRED: Bắt buộc đăng nhập để lập biên bản sự cố dịch vụ, không chấp nhận tự khai reportedBy.',
+      );
+    }
+    if (String(actor.role).toUpperCase() === 'CUSTOMER') {
+      throw new ForbiddenException('Khách hàng không được tự tạo biên bản Service Recovery nội bộ.');
+    }
+    if (actor.role !== 'ADMIN') {
       await assertBookingOperator(
         this.dataSource.manager,
         booking as any,
@@ -1326,7 +1610,7 @@ export class ServicesService {
         'SERVICE_REQUEST',
       );
     }
-    const authoritativeReporter = actor ? Number(actor.id) : Number(dto.reportedBy);
+    const authoritativeReporter = Number(actor.id);
 
     const runCreateRecovery = async (em?: any) => {
       const recoveryRepo = em?.getRepository ? em.getRepository(ServiceRecoveryLog) : this.recoveryLogRepo;
@@ -1393,37 +1677,49 @@ export class ServicesService {
     dto: ApproveRecoveryDto,
     actor?: User,
   ): Promise<ServiceRecoveryLog> {
+    if (!actor?.id || String(actor.role).toUpperCase() === 'CUSTOMER') {
+      throw new ForbiddenException('Bắt buộc đăng nhập bằng tài khoản Quản lý khách sạn hoặc ADMIN để phê duyệt biên bản đền bù.');
+    }
     const log = await this.recoveryLogRepo.findOne({ where: { id } });
     if (!log)
       throw new NotFoundException(`Biên bản recovery #${id} không tồn tại`);
+    if (log.status && log.status !== 'PENDING') {
+      throw new ConflictException(
+        `RECOVERY_ALREADY_DECIDED: Biên bản đền bù #${id} đã được xử lý trước đó (${log.status}).`,
+      );
+    }
 
-    if (actor) {
-      // Maker-Checker (Section 02.5 & 20.3): Không tự duyệt biên bản đền bù do chính mình lập
-      if (log.reportedBy && Number(log.reportedBy) === Number(actor.id)) {
-        throw new ForbiddenException(
-          'Không thể tự phê duyệt biên bản đền bù do chính mình lập (Nguyên tắc Maker-Checker).',
-        );
+    // Maker-Checker (Section 02.5 & 20.3): Không tự duyệt biên bản đền bù do chính mình lập
+    if (log.reportedBy && Number(log.reportedBy) === Number(actor.id)) {
+      throw new ForbiddenException(
+        'Không thể tự phê duyệt biên bản đền bù do chính mình lập (Nguyên tắc Maker-Checker).',
+      );
+    }
+
+    if (actor.role === 'EMPLOYEE') {
+      const [booking] = await this.dataSource.query(
+        'SELECT hotel_id AS hotelId FROM bookings WHERE id = ? LIMIT 1',
+        [log.bookingId],
+      );
+      if (!booking) {
+        throw new NotFoundException('Không tìm thấy booking tương ứng với biên bản đền bù.');
       }
-
-      if (actor.role === 'EMPLOYEE') {
-        const [booking] = await this.dataSource.query(
-          'SELECT hotel_id AS hotelId FROM bookings WHERE id = ? LIMIT 1',
-          [log.bookingId],
+      const isManager = await this.isHotelManager(actor.id, booking.hotelId);
+      if (!isManager) {
+        throw new ForbiddenException(
+          'Chỉ Quản lý khách sạn (MANAGER) của cơ sở này hoặc Quản trị viên mới có quyền phê duyệt biên bản đền bù.',
         );
-        if (!booking) {
-          throw new NotFoundException('Không tìm thấy booking tương ứng với biên bản đền bù.');
-        }
-        const isManager = await this.isHotelManager(actor.id, booking.hotelId);
-        if (!isManager) {
-          throw new ForbiddenException(
-            'Chỉ Quản lý khách sạn (MANAGER) của cơ sở này hoặc Quản trị viên mới có quyền phê duyệt biên bản đền bù.',
-          );
-        }
       }
     }
 
-    log.approvedBy = dto.approvedBy ?? (actor ? Number(actor.id) : null);
+    log.approvedBy = Number(actor.id);
     log.status = dto.decision === 'APPROVED' ? 'APPROVED' : 'REJECTED';
+    if (typeof this.dataSource?.transaction === 'function') {
+      return this.dataSource.transaction(async (em) => {
+        const repo = em?.getRepository ? em.getRepository(ServiceRecoveryLog) : this.recoveryLogRepo;
+        return repo.save(log);
+      });
+    }
     return this.recoveryLogRepo.save(log);
   }
 

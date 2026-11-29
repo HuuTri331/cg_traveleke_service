@@ -58,7 +58,7 @@ export class BookingsController {
       (req.headers?.['x-forwarded-for'] as string) ||
       req.socket?.remoteAddress ||
       '127.0.0.1';
-    return this.bookingsService.create(dto, ip.split(',')[0].trim());
+    return this.bookingsService.create(dto, ip.split(',')[0].trim(), user.id);
   }
 
   // ================================

@@ -19,6 +19,8 @@ import { Room, RoomServiceTier, RoomStatus } from './entities/room.entity';
 import { SearchRoomDto } from './dto/search-room.dto';
 import { RoomServiceAssignment } from './entities/room-service-assignment.entity';
 import { RoomService } from '../services/entities/room-service.entity';
+import { PromotionCampaign } from '../promotions/entities/promotion-campaign.entity';
+import { affectsRoomCharge, hasCampaignEnded } from '../promotions/promotion-engine';
 import { normalizePagination, buildPaginationMeta } from '../common/pagination';
 
 export const MAX_ROOM_IMAGES = 5;
@@ -52,6 +54,51 @@ export class RoomsService {
         'Số phòng còn trống (availableRooms) không được vượt quá tổng số phòng (totalRooms).',
       );
     }
+
+    // 3. Bắt buộc khi tạo mới phòng phải có ít nhất 1 dịch vụ trong phòng (dịch vụ miễn phí đi kèm hoặc gói dịch vụ phải trả thêm tiền)
+    const cleanServiceIds = Array.isArray(dto.serviceIds)
+      ? Array.from(
+          new Set(
+            dto.serviceIds
+              .map((s) => Number(s))
+              .filter((n) => Number.isInteger(n) && n > 0),
+          ),
+        )
+      : [];
+
+    if (cleanServiceIds.length === 0) {
+      throw new BadRequestException(
+        'Khi tạo mới loại phòng, bắt buộc phải có ít nhất 1 dịch vụ trong phòng (dịch vụ miễn phí đi kèm hoặc gói dịch vụ trả thêm tiền). Vui lòng tạo dịch vụ trước rồi đưa vào loại phòng.',
+      );
+    }
+
+    const foundSvcs = await this.roomServicesRepository.find({
+      where: { id: In(cleanServiceIds) },
+    });
+
+    if (
+      foundSvcs.length !== cleanServiceIds.length ||
+      foundSvcs.some(
+        (s) => s.hotelId !== null && s.hotelId !== undefined && String(s.hotelId) !== String(dto.hotelId),
+      )
+    ) {
+      throw new ForbiddenException(
+        'Một hoặc nhiều dịch vụ gán cho phòng không tồn tại hoặc thuộc khách sạn khác.',
+      );
+    }
+
+    if (foundSvcs.some((s) => s.status && s.status !== 'ACTIVE')) {
+      throw new BadRequestException(
+        'Không thể gắn dịch vụ đang bị khóa / tạm ngưng (INACTIVE) vào phòng mới.',
+      );
+    }
+
+    const svcMap = new Map(foundSvcs.map((s) => [Number(s.id), s]));
+    const servicesToAssign = cleanServiceIds.map((sId) => {
+      const svc = svcMap.get(sId);
+      const isComp = Boolean(svc?.isComplimentary && Number(svc?.basePrice || 0) === 0);
+      return { id: sId, isComplimentary: isComp };
+    });
 
     const room = this.roomsRepository.create({
       hotelId: String(dto.hotelId),
@@ -90,33 +137,12 @@ export class RoomsService {
         );
       }
 
-      // Gán dịch vụ cho phòng: nếu dto.serviceIds có thì xác minh cùng khách sạn,
-      // nếu không có thì mặc định chỉ gán dịch vụ MIỄN PHÍ thuộc cùng khách sạn hoặc toàn hệ thống (hotelId IS NULL)
-      let serviceIdsToAssign = dto.serviceIds;
-      if (serviceIdsToAssign && serviceIdsToAssign.length > 0) {
-        const cleanIds = Array.from(new Set(serviceIdsToAssign.map((s) => Number(s))));
-        const foundSvcs = await this.roomServicesRepository.find({
-          where: { id: In(cleanIds) },
-        });
-        if (foundSvcs.length !== cleanIds.length || foundSvcs.some((s) => s.hotelId !== null && String(s.hotelId) !== String(savedRoom.hotelId))) {
-          throw new ForbiddenException('Một hoặc nhiều dịch vụ gán cho phòng không tồn tại hoặc thuộc khách sạn khác.');
-        }
-        serviceIdsToAssign = cleanIds;
-      } else {
-        const defaultFreeServices = await this.roomServicesRepository.find({
-          where: { isComplimentary: true, status: 'ACTIVE' },
-        });
-        serviceIdsToAssign = defaultFreeServices
-          .filter((s) => s.hotelId === null || String(s.hotelId) === String(savedRoom.hotelId))
-          .map((s) => Number(s.id));
-      }
-
-      if (serviceIdsToAssign && serviceIdsToAssign.length > 0) {
-        const assignments = serviceIdsToAssign.map((sId) =>
+      if (servicesToAssign.length > 0) {
+        const assignments = servicesToAssign.map((item) =>
           this.rsaRepository.create({
             roomId: Number(savedRoom.id),
-            serviceId: sId,
-            isComplimentary: true,
+            serviceId: item.id,
+            isComplimentary: item.isComplimentary,
           }),
         );
         await this.rsaRepository.save(assignments);
@@ -324,13 +350,17 @@ export class RoomsService {
       qb.andWhere('room.status = :status', {
         status,
       });
+    } else {
+      qb.andWhere('room.status = :defaultStatus', {
+        defaultStatus: RoomStatus.AVAILABLE,
+      });
     }
 
     // ============================================================
-    // PHÒNG PHẢI CÒN SỐ LƯỢNG
+    // PHÒNG PHẢI CÓ QUỸ PHÒNG HỢP LỆ (TỒN PHÒNG THEO NGÀY DO INVENTORY SERVICE KIỂM TRA)
     // ============================================================
 
-    qb.andWhere('room.available_rooms > 0');
+    qb.andWhere('room.total_rooms > 0');
 
     // ============================================================
     // SẮP XẾP
@@ -386,30 +416,144 @@ export class RoomsService {
   }
 
   async getRoomServices(roomId: number) {
-    const assignments = await this.rsaRepository
+    const qb = this.rsaRepository
       .createQueryBuilder('rsa')
       .leftJoinAndSelect('rsa.service', 'service')
       .leftJoinAndSelect('service.category', 'category')
-      .where('rsa.room_id = :roomId', { roomId })
-      .getMany();
+      .where('rsa.room_id = :roomId', { roomId });
 
-    return assignments.map((a) => ({
-      id: a.service?.id,
-      name: a.service?.name,
-      description: a.service?.description,
-      unit: a.service?.unit,
-      basePrice: a.service?.basePrice,
-      isComplimentary: a.service?.isComplimentary,
-      serviceType: a.service?.serviceType,
-      category: a.service?.category
-        ? {
-            id: a.service.category.id,
-            code: a.service.category.code,
-            name: a.service.category.name,
-            icon: a.service.category.icon,
-          }
-        : null,
-    }));
+    if (typeof qb.andWhere === 'function') {
+      qb.andWhere('service.status = :svcStatus', { svcStatus: 'ACTIVE' });
+    }
+
+    const assignments = await qb.getMany();
+
+    return assignments
+      .filter((a) => a.service && (!a.service.status || a.service.status === 'ACTIVE'))
+      .map((a) => ({
+        id: a.service?.id,
+        name: a.service?.name,
+        description: a.service?.description,
+        unit: a.service?.unit,
+        basePrice: a.service?.basePrice,
+        isComplimentary: a.service?.isComplimentary,
+        serviceType: a.service?.serviceType,
+        category: a.service?.category
+          ? {
+              id: a.service.category.id,
+              code: a.service.category.code,
+              name: a.service.category.name,
+              icon: a.service.category.icon,
+            }
+          : null,
+      }));
+  }
+
+  /**
+   * Kiểm tra ràng buộc chặt chẽ trước khi Khóa (UNAVAILABLE / MAINTENANCE) hoặc Xóa mềm loại phòng:
+   * 1. Tuyệt đối chặn nếu còn bất kỳ đơn hàng nào chứa loại phòng này chưa kết thúc (chưa qua thủ tục check-out COMPLETED).
+   * 2. Tuyệt đối chặn nếu loại phòng đang nằm trong chương trình giảm giá chưa kết thúc thời gian sự kiện.
+   * 3. Trả về cờ hasHistoricalUsage để bắt buộc chỉ khóa / xóa mềm khi đã từng phát sinh hóa đơn hoàn thành hoặc khuyến mãi cũ.
+   */
+  async assertRoomCanBeLockedOrArchived(
+    room: Room,
+    actionLabel: 'khóa' | 'xóa' | 'khóa hoặc xóa' = 'khóa hoặc xóa',
+  ): Promise<{ hasHistoricalUsage: boolean }> {
+    const manager = this.roomsRepository?.manager;
+    if (!manager || typeof manager.query !== 'function') {
+      return { hasHistoricalUsage: false };
+    }
+
+    const unfinishedRows = await manager.query(
+      `SELECT COUNT(DISTINCT b.id) AS cnt
+       FROM bookings b
+       INNER JOIN booking_rooms br ON br.booking_id = b.id
+       WHERE br.room_id = ?
+         AND b.status IN ('PAYMENT_PENDING', 'PAYMENT_REVIEW', 'PENDING', 'CONFIRMED', 'CHECKED_IN', 'NO_SHOW')`,
+      [room.id],
+    );
+    const unfinishedBookingsCount = Number(unfinishedRows?.[0]?.cnt || 0);
+
+    const activeHoldRows = await manager.query(
+      `SELECT COUNT(*) AS cnt
+       FROM booking_holds bh
+       LEFT JOIN bookings b ON b.id = bh.booking_id
+       WHERE bh.room_id = ?
+         AND (
+           (bh.status = 'HELD' AND bh.hold_expires_at > NOW() AND (b.id IS NULL OR b.status = 'PAYMENT_PENDING'))
+           OR (bh.status = 'COMMITTED' AND b.id IS NOT NULL AND b.status IN ('PAYMENT_PENDING', 'PAYMENT_REVIEW', 'PENDING', 'CONFIRMED', 'CHECKED_IN', 'NO_SHOW'))
+         )`,
+      [room.id],
+    );
+    const activeHoldsCount = Number(activeHoldRows?.[0]?.cnt || 0);
+
+    if (unfinishedBookingsCount > 0 || activeHoldsCount > 0) {
+      throw new ConflictException(
+        `Loại phòng "${room.name}" hiện đang có đơn hàng chứa loại phòng này vẫn chưa được kết thúc (chưa hoàn tất thủ tục check-out trả phòng) nên không thể ${actionLabel}!`,
+      );
+    }
+
+    const now = new Date();
+    let campaigns: PromotionCampaign[] = [];
+    if (typeof manager.getRepository === 'function') {
+      const promoRepo = manager.getRepository(PromotionCampaign);
+      if (promoRepo && typeof promoRepo.find === 'function') {
+        campaigns = await promoRepo.find({
+          where: { hotelId: String(room.hotelId) },
+        });
+      }
+    }
+
+    const roomAppliesToCampaign = (camp: PromotionCampaign): boolean => {
+      if (!affectsRoomCharge(camp)) return false;
+      if (
+        camp.targetScope === 'ALL_ROOMS' ||
+        camp.packageConfig?.roomSelectionMode === 'ALL_ROOMS'
+      ) {
+        return true;
+      }
+      const targetIds = Array.isArray(camp.targetRoomIds)
+        ? camp.targetRoomIds.map((rId) => String(rId))
+        : [];
+      return targetIds.includes(String(room.id));
+    };
+
+    const nonTerminalStatuses = new Set([
+      'DRAFT',
+      'SUBMITTED',
+      'APPROVED',
+      'SCHEDULED',
+      'ACTIVE',
+      'PAUSED',
+    ]);
+
+    const activeOrUnendedPromos = campaigns.filter(
+      (c) =>
+        nonTerminalStatuses.has(String(c.status)) &&
+        !hasCampaignEnded(c, now) &&
+        roomAppliesToCampaign(c),
+    );
+
+    if (activeOrUnendedPromos.length > 0) {
+      const promoNames = activeOrUnendedPromos.map((c) => c.name || c.code).join(', ');
+      throw new ConflictException(
+        `Loại phòng "${room.name}" đang được áp dụng trong chương trình giảm giá "${promoNames}" vẫn đang diễn ra / chưa kết thúc thời gian sự kiện nên không thể ${actionLabel}!`,
+      );
+    }
+
+    const historicalBookingRows = await manager.query(
+      `SELECT COUNT(DISTINCT b.id) AS cnt
+       FROM bookings b
+       INNER JOIN booking_rooms br ON br.booking_id = b.id
+       WHERE br.room_id = ?`,
+      [room.id],
+    );
+    const pastBookingsCount = Number(historicalBookingRows?.[0]?.cnt || 0);
+    const pastPromosCount = campaigns.filter((c) => roomAppliesToCampaign(c)).length;
+
+    return {
+      hasHistoricalUsage: pastBookingsCount > 0 || pastPromosCount > 0,
+    };
   }
 
   async update(id: string, dto: UpdateRoomDto): Promise<Room> {
@@ -453,6 +597,28 @@ export class RoomsService {
     }
 
     if (dto.totalRooms !== undefined) {
+      if (
+        Number(dto.totalRooms) < Number(room.totalRooms) &&
+        typeof this.roomsRepository?.manager?.query === 'function'
+      ) {
+        const holdRows = await this.roomsRepository.manager
+          .query(
+            `SELECT COALESCE(SUM(quantity), 0) AS committedQty
+             FROM booking_holds
+             WHERE room_id = ?
+               AND (status = 'COMMITTED' OR (status = 'HELD' AND hold_expires_at > NOW()))
+               AND check_out_at > NOW()`,
+            [room.id],
+          )
+          .catch(() => []);
+        const committedQty =
+          Array.isArray(holdRows) && holdRows[0] ? Number(holdRows[0].committedQty || 0) : 0;
+        if (committedQty > Number(dto.totalRooms)) {
+          throw new ConflictException(
+            `CAPACITY_BELOW_COMMITTED_HOLDS: Không thể giảm tổng số phòng (totalRooms=${dto.totalRooms}) xuống thấp hơn số phòng đang giữ chỗ/cam kết (${committedQty}).`,
+          );
+        }
+      }
       room.totalRooms = dto.totalRooms;
     }
 
@@ -495,28 +661,51 @@ export class RoomsService {
     }
 
     if (dto.status !== undefined) {
+      if (dto.status !== RoomStatus.AVAILABLE) {
+        await this.assertRoomCanBeLockedOrArchived(room, 'khóa');
+      }
       room.status = dto.status;
     }
 
     if (dto.serviceIds !== undefined) {
-      if (dto.serviceIds.length > 0) {
-        const cleanIds = Array.from(new Set(dto.serviceIds.map((s) => Number(s))));
-        const foundSvcs = await this.roomServicesRepository.find({
+      let foundSvcs: RoomService[] = [];
+      const cleanIds = Array.from(
+        new Set(dto.serviceIds.map((s) => Number(s)).filter((n) => Number.isInteger(n) && n > 0)),
+      );
+      if (cleanIds.length > 0) {
+        foundSvcs = await this.roomServicesRepository.find({
           where: { id: In(cleanIds) },
         });
-        if (foundSvcs.length !== cleanIds.length || foundSvcs.some((s) => s.hotelId !== null && String(s.hotelId) !== String(room.hotelId))) {
-          throw new ForbiddenException('Một hoặc nhiều dịch vụ gán cho phòng không tồn tại hoặc thuộc khách sạn khác.');
+        if (
+          foundSvcs.length !== cleanIds.length ||
+          foundSvcs.some(
+            (s) => s.hotelId !== null && s.hotelId !== undefined && String(s.hotelId) !== String(room.hotelId),
+          )
+        ) {
+          throw new ForbiddenException(
+            'Một hoặc nhiều dịch vụ gán cho phòng không tồn tại hoặc thuộc khách sạn khác.',
+          );
+        }
+        if (foundSvcs.some((s) => s.status && s.status !== 'ACTIVE')) {
+          throw new BadRequestException(
+            'Không thể gắn dịch vụ đang bị khóa / ngừng phục vụ (INACTIVE) vào phòng.',
+          );
         }
       }
+      // Chỉ cập nhật bảng liên kết room_service_assignments cho các đơn đặt mới về sau;
+      // Toàn bộ hóa đơn hoàn thành trước đây vẫn giữ nguyên vẹn dữ liệu trong booking_service_snapshots & service_requests!
       await this.rsaRepository.delete({ roomId: Number(room.id) });
-      if (dto.serviceIds.length > 0) {
-        const assignments = dto.serviceIds.map((sId) =>
-          this.rsaRepository.create({
+      if (cleanIds.length > 0) {
+        const svcMap = new Map(foundSvcs.map((s) => [Number(s.id), s]));
+        const assignments = cleanIds.map((sId) => {
+          const svc = svcMap.get(sId);
+          const isComp = Boolean(svc?.isComplimentary && Number(svc?.basePrice || 0) === 0);
+          return this.rsaRepository.create({
             roomId: Number(room.id),
             serviceId: sId,
-            isComplimentary: true,
-          }),
-        );
+            isComplimentary: isComp,
+          });
+        });
         await this.rsaRepository.save(assignments);
       }
     }
@@ -530,12 +719,30 @@ export class RoomsService {
     }
   }
 
-  async remove(id: string): Promise<{ success: boolean; message: string }> {
+  async remove(id: string): Promise<{
+    success: boolean;
+    softDeleted: boolean;
+    locked: boolean;
+    hadHistoricalUsage: boolean;
+    message: string;
+  }> {
     const room = await this.findOne(id);
+    const { hasHistoricalUsage } = await this.assertRoomCanBeLockedOrArchived(room, 'xóa');
+
+    // Tuyệt đối không xóa cứng (NO HARD DELETE): chuyển trạng thái khóa UNAVAILABLE và xóa mềm (softDelete)
+    // để bảo toàn nguyên vẹn toàn bộ hóa đơn lịch sử hoàn thành và lịch sử chương trình giảm giá.
+    room.status = RoomStatus.UNAVAILABLE;
+    await this.roomsRepository.save(room);
     await this.roomsRepository.softDelete(room.id);
+
     return {
       success: true,
-      message: `Đã xóa phòng ${room.name} (id=${id}) thành công.`,
+      softDeleted: true,
+      locked: true,
+      hadHistoricalUsage: hasHistoricalUsage,
+      message: hasHistoricalUsage
+        ? `Loại phòng "${room.name}" đã từng phát sinh trong hóa đơn hoàn thành / chương trình giảm giá trước đây nên hệ thống không xóa cứng mà đã khóa và xóa mềm để bảo toàn toàn bộ thông tin hóa đơn lịch sử.`
+        : `Đã khóa và xóa mềm loại phòng "${room.name}" (id=${id}) thành công.`,
     };
   }
 

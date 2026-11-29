@@ -4,12 +4,14 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 
 import { HotelStaff } from './entities/hotel-staff.entity';
 import { AssignStaffDto } from './dto/assign-staff.dto';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
 
 @Injectable()
 export class HotelStaffService {
@@ -17,6 +19,7 @@ export class HotelStaffService {
     @InjectRepository(HotelStaff)
     private readonly hotelStaffRepository: Repository<HotelStaff>,
     private readonly dataSource: DataSource,
+    @Optional() private readonly realtimeGateway?: RealtimeGateway,
   ) {}
 
   /**
@@ -202,7 +205,72 @@ export class HotelStaffService {
       }
     }
 
+    // Rủi ro Mới E (Section 41): Kiểm tra Quản lý cuối cùng và các nghĩa vụ vận hành đang mở trước khi gỡ nhân sự
+    if (typeof this.dataSource?.query === 'function') {
+      if (assignment.staffRole === 'MANAGER' && assignment.status === 'ACTIVE') {
+        const otherManagers = await this.dataSource.query(
+          `SELECT id FROM hotel_staff
+           WHERE hotel_id = ? AND staff_role = 'MANAGER' AND status = 'ACTIVE' AND id != ?
+           LIMIT 1`,
+          [assignment.hotelId, assignment.id],
+        );
+        if (Array.isArray(otherManagers) && otherManagers.length === 0 && (!actor || actor.role !== 'ADMIN')) {
+          throw new ConflictException(
+            'LAST_HOTEL_MANAGER_REQUIRED: Không thể gỡ Quản lý duy nhất đang hoạt động của khách sạn khi chưa có Quản lý thay thế.',
+          );
+        }
+      }
+
+      const [openBookingRows, openTaskRows, activeShiftRows, activeCoverageRows] = await Promise.all([
+        this.dataSource.query(
+          `SELECT id FROM bookings
+           WHERE hotel_id = ? AND handled_by = ?
+             AND status IN ('PENDING', 'CONFIRMED', 'CHECKED_IN', 'WAITING_INFO')
+           LIMIT 1`,
+          [assignment.hotelId, assignment.staffUserId],
+        ),
+        this.dataSource.query(
+          `SELECT id FROM guest_work_tasks
+           WHERE hotel_id = ?
+             AND (assigned_staff_id = ? OR active_executor_id = ?)
+             AND status IN ('ASSIGNED', 'ACCEPTED', 'IN_PROGRESS')
+           LIMIT 1`,
+          [assignment.hotelId, assignment.staffUserId, assignment.staffUserId],
+        ),
+        this.dataSource.query(
+          `SELECT id FROM staff_shifts
+           WHERE hotel_id = ? AND staff_id = ? AND status = 'ACTIVE'
+           LIMIT 1`,
+          [assignment.hotelId, assignment.staffUserId],
+        ),
+        this.dataSource.query(
+          `SELECT id FROM booking_coverage_grants
+           WHERE hotel_id = ?
+             AND (principal_staff_id = ? OR delegate_staff_id = ?)
+             AND status IN ('APPROVED_PENDING_ACCEPTANCE', 'ACTIVE')
+           LIMIT 1`,
+          [assignment.hotelId, assignment.staffUserId, assignment.staffUserId],
+        ),
+      ]);
+
+      const hasOpenObligations =
+        (Array.isArray(openBookingRows) && openBookingRows.length > 0) ||
+        (Array.isArray(openTaskRows) && openTaskRows.length > 0) ||
+        (Array.isArray(activeShiftRows) && activeShiftRows.length > 0) ||
+        (Array.isArray(activeCoverageRows) && activeCoverageRows.length > 0);
+
+      if (hasOpenObligations) {
+        throw new ConflictException(
+          'OPEN_OBLIGATIONS_REQUIRE_HANDOVER: Nhân sự này còn đơn đặt phòng, nhiệm vụ khách hàng, ca trực hoặc ủy quyền đang mở tại khách sạn. Bắt buộc hoàn tất bàn giao trước khi gỡ phân công.',
+        );
+      }
+    }
+
     await this.hotelStaffRepository.delete(id);
+    this.realtimeGateway?.evictUserFromHotelRoom(
+      assignment.staffUserId,
+      assignment.hotelId,
+    );
 
     return {
       success: true,

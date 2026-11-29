@@ -28,7 +28,7 @@ import { UpdateHotelDto } from './dto/update-hotel.dto';
 import { SearchHotelDto } from './dto/search-hotel.dto';
 
 import { HotelsService } from './hotels.service';
-import { createMulterOptions } from './upload-image.config';
+import { assertValidImageMagicBytes, createMulterOptions } from './upload-image.config';
 import { RateLimiterGuard } from '../rate-limit/rate-limiter.guard';
 import { RateLimit } from '../rate-limit/rate-limit.decorator';
 
@@ -126,6 +126,10 @@ export class HotelsController {
     }
     if (!files || files.length === 0) {
       throw new BadRequestException('Vui lòng đính kèm ít nhất 1 file ảnh.');
+    }
+
+    for (const file of files) {
+      assertValidImageMagicBytes(file.path || file.buffer);
     }
 
     const dtos: AddHotelImageDto[] = files.map((file, index) => ({

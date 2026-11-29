@@ -58,10 +58,12 @@ export class ServicesController {
   getAllRoomServices(
     @Query('hotelId') hotelId?: string,
     @Query('categoryId') categoryId?: string,
+    @Query('includeInactive') includeInactive?: string,
   ) {
     return this.servicesService.getAllRoomServices(
       hotelId ? Number(hotelId) : undefined,
       categoryId ? Number(categoryId) : undefined,
+      includeInactive === 'true',
     );
   }
 
@@ -168,8 +170,25 @@ export class ServicesController {
 
   @Delete('room-services/:id')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  deleteRoomService(@Param('id', ParseIntPipe) id: number) {
+  @Roles('ADMIN', 'EMPLOYEE')
+  async deleteRoomService(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: User,
+  ) {
+    if (user && user.role === 'EMPLOYEE') {
+      const svc = await this.servicesService.getRoomServiceById(id);
+      if (!svc.hotelId) {
+        throw new ForbiddenException(
+          'Chỉ Quản trị viên hệ thống (ADMIN) mới có quyền khóa hoặc xóa dịch vụ dùng chung toàn hệ thống.',
+        );
+      }
+      const isManager = await this.servicesService.isHotelManager(user.id, svc.hotelId);
+      if (!isManager) {
+        throw new ForbiddenException(
+          'Nhân viên lễ tân / nhân viên vận hành không có quyền khóa hoặc xóa dịch vụ phòng. Chỉ Quản lý khách sạn (MANAGER) hoặc Admin mới được phép thực hiện.',
+        );
+      }
+    }
     return this.servicesService.deleteRoomService(id);
   }
 

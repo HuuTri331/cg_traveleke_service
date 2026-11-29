@@ -12,6 +12,7 @@ export interface JwtPayload {
   email: string;
   role: string;
   sessionId?: string;
+  type?: string;
 }
 
 @Injectable()
@@ -30,13 +31,24 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: JwtPayload): Promise<User> {
+    // Chặn tuyệt đối việc lạm dụng token khác mục đích (vd: EMAIL_VERIFICATION) làm Access Token
+    if (payload?.type && payload.type !== 'ACCESS') {
+      throw new UnauthorizedException(
+        'Loại mã xác thực không hợp lệ cho phiên truy cập API.',
+      );
+    }
+
     const user = await this.usersRepository.findOne({
       where: { id: payload.sub },
     });
 
-    if (!user || user.status !== 'ACTIVE') {
+    if (
+      !user ||
+      user.status !== 'ACTIVE' ||
+      (user.role === 'CUSTOMER' && user.emailVerifiedAt === null)
+    ) {
       throw new UnauthorizedException(
-        'Phiên đăng nhập không hợp lệ hoặc tài khoản đã bị khoá.',
+        'Phiên đăng nhập không hợp lệ, tài khoản chưa xác thực email hoặc đã bị khoá.',
       );
     }
 
@@ -48,12 +60,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
           [payload.sessionId],
         );
         if (
-          Array.isArray(sessionRows) &&
-          sessionRows.length > 0 &&
+          !Array.isArray(sessionRows) ||
+          sessionRows.length === 0 ||
           !sessionRows.some((r: any) => r.status === 'ACTIVE')
         ) {
           throw new UnauthorizedException(
-            'Phiên đăng nhập đã đăng xuất hoặc bị thu hồi. Vui lòng đăng nhập lại.',
+            'Phiên đăng nhập không tồn tại, đã đăng xuất hoặc bị thu hồi. Vui lòng đăng nhập lại.',
           );
         }
       } else {
@@ -62,12 +74,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
           [user.id],
         );
         if (
-          Array.isArray(activeRows) &&
-          activeRows.length > 0 &&
+          !Array.isArray(activeRows) ||
+          activeRows.length === 0 ||
           activeRows.every((r: any) => r.status === 'REVOKED')
         ) {
           throw new UnauthorizedException(
-            'Phiên đăng nhập đã bị thu hồi. Vui lòng đăng nhập lại.',
+            'Phiên đăng nhập không hợp lệ hoặc đã bị thu hồi. Vui lòng đăng nhập lại.',
           );
         }
       }

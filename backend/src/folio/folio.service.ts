@@ -273,55 +273,90 @@ export class FolioService {
       throw new ConflictException(`DUPLICATE_PROVIDER_REF: Mã giao dịch "${cleanRef}" đã được sử dụng.`);
     }
 
-    let isVerified = Boolean(dto.verifiedByGateway && actorRole === 'ADMIN');
-    if (!isVerified && typeof this.dataSource?.query === 'function') {
+    let isVerified = false;
+    let verifiedApproverId: string | null = null;
+    if (typeof this.dataSource?.query === 'function') {
       const paidTx = await this.dataSource.query(
-        `SELECT id FROM payment_transactions WHERE booking_id = ? AND status = 'PAID' AND (txn_ref = ? OR vnp_transaction_no = ?) LIMIT 1`,
+        `SELECT id, amount FROM payment_transactions WHERE booking_id = ? AND status = 'PAID' AND (txn_ref = ? OR vnp_transaction_no = ?) LIMIT 1`,
         [folio.bookingId, cleanRef, cleanRef],
       );
-      isVerified = Array.isArray(paidTx) && paidTx.length > 0;
+      if (Array.isArray(paidTx) && paidTx.length > 0) {
+        const txAmt = paidTx[0]?.amount !== undefined ? Math.round(Number(paidTx[0].amount)) : Math.round(Number(dto.amountVnd));
+        if (txAmt === Math.round(Number(dto.amountVnd))) {
+          isVerified = true;
+        }
+      }
       if (!isVerified && dto.approvalRequestId) {
         const appRows = await this.dataSource.query(
-          `SELECT id FROM approval_requests WHERE id = ? AND hotel_id = ? AND status = 'APPROVED' LIMIT 1`,
+          `SELECT id, hotel_id AS hotelId, booking_id AS bookingId, requested_by AS requestedBy,
+                  reviewed_by AS reviewedBy, amount, status
+           FROM approval_requests
+           WHERE id = ? AND hotel_id = ? AND status = 'APPROVED' LIMIT 1`,
           [dto.approvalRequestId, folio.hotelId],
         );
-        isVerified = Array.isArray(appRows) && appRows.length > 0;
+        if (Array.isArray(appRows) && appRows.length > 0) {
+          const app = appRows[0];
+          const bookingMatches = !app.bookingId || String(app.bookingId) === String(folio.bookingId);
+          const amountMatches =
+            app.amount === undefined ||
+            Math.round(Number(app.amount || 0)) === Math.round(Number(dto.amountVnd || 0));
+          const reviewerValid =
+            Boolean(app.reviewedBy) &&
+            (!app.requestedBy || String(app.requestedBy) !== String(app.reviewedBy)) &&
+            String(app.reviewedBy) !== String(actor.id);
+          if (bookingMatches && amountMatches && reviewerValid) {
+            isVerified = true;
+            verifiedApproverId = String(app.reviewedBy);
+          }
+        }
       }
     }
 
-    const now = new Date();
-    const settlementEntity = this.settlementRepo.create({
-      folioId: String(folio.id),
-      bookingId: String(folio.bookingId),
-      hotelId: String(folio.hotelId),
-      method: dto.method || 'VN_QR_TRANSFER',
-      amountVnd: this.propertyClock.assertValidVndAmount(dto.amountVnd, false),
-      providerRef: cleanRef,
-      evidenceUrl: dto.evidenceUrl || null,
-      status: isVerified ? 'VERIFIED' : 'PENDING_VERIFICATION',
-      paidAt: now,
-      verifiedAt: isVerified ? now : (null as any),
-      recordedBy: String(actor.id),
-      commandId: dto.commandId.trim(),
-    });
-    const settlement = await this.settlementRepo.save(settlementEntity);
-
-    if (isVerified) {
-      await this.postEntryOnce({
-        bookingId: folio.bookingId,
-        hotelId: folio.hotelId,
-        entryKind: FolioEntryKind.DESK_SETTLEMENT,
-        direction: 'PAYMENT',
-        amountVnd: Number(settlement.amountVnd),
-        sourceType: 'FOLIO_SETTLEMENT',
-        sourceId: String(settlement.id),
-        description: `Thanh toán tất toán Folio (${settlement.method} - ${settlement.providerRef})`,
-        actorId: actor.id,
-        idempotencyKey: `FOLIO_SETTLEMENT:${settlement.id}`,
+    const persistSettlementAndEntry = async (em?: EntityManager) => {
+      const sRepo = em ? em.getRepository(FolioSettlement) : this.settlementRepo;
+      const now = new Date();
+      const settlementEntity = sRepo.create({
+        folioId: String(folio.id),
+        bookingId: String(folio.bookingId),
+        hotelId: String(folio.hotelId),
+        method: dto.method || 'VN_QR_TRANSFER',
+        amountVnd: this.propertyClock.assertValidVndAmount(dto.amountVnd, false),
+        providerRef: cleanRef,
+        evidenceUrl: dto.evidenceUrl || null,
+        status: isVerified ? 'VERIFIED' : 'PENDING_VERIFICATION',
+        paidAt: now,
+        verifiedAt: isVerified ? now : (null as any),
+        recordedBy: String(actor.id),
+        commandId: dto.commandId.trim(),
       });
-    }
+      const settlement = await sRepo.save(settlementEntity);
 
-    return settlement;
+      if (isVerified) {
+        await this.postEntryOnce(
+          {
+            bookingId: folio.bookingId,
+            hotelId: folio.hotelId,
+            entryKind: FolioEntryKind.DESK_SETTLEMENT,
+            direction: 'PAYMENT',
+            amountVnd: Number(settlement.amountVnd),
+            sourceType: 'FOLIO_SETTLEMENT',
+            sourceId: String(settlement.id),
+            description: `Thanh toán tất toán Folio (${settlement.method} - ${settlement.providerRef})`,
+            actorId: actor.id,
+            approvedBy: verifiedApproverId || actor.id,
+            idempotencyKey: `FOLIO_SETTLEMENT:${settlement.id}`,
+          },
+          em,
+        );
+      }
+
+      return settlement;
+    };
+
+    if (typeof this.dataSource?.transaction === 'function') {
+      return this.dataSource.transaction(async (em) => persistSettlementAndEntry(em));
+    }
+    return persistSettlementAndEntry();
   }
 
   async verifySettlement(settlementId: string, actor: { id: string; role: string }) {
@@ -331,6 +366,14 @@ export class FolioService {
     }
     const settlement = await this.settlementRepo.findOne({ where: { id: String(settlementId) } });
     if (!settlement) throw new NotFoundException(`Phiếu thu #${settlementId} không tồn tại.`);
+    if (settlement.status && settlement.status !== 'PENDING_VERIFICATION') {
+      throw new ConflictException(
+        'SETTLEMENT_NOT_PENDING: Chỉ có thể xác minh phiếu thu đang ở trạng thái PENDING_VERIFICATION.',
+      );
+    }
+    if (settlement.recordedBy && String(settlement.recordedBy) === String(actor.id) && actorRole !== 'ADMIN') {
+      throw new ForbiddenException('MAKER_CHECKER_VIOLATION: Người ghi nhận phiếu thu không được tự xác minh phiếu thu của chính mình.');
+    }
     if (actorRole !== 'ADMIN' && typeof this.dataSource?.query === 'function') {
       const mgrRows = await this.dataSource.query(
         `SELECT id FROM hotel_staff WHERE hotel_id = ? AND staff_user_id = ? AND staff_role = 'MANAGER' AND status = 'ACTIVE' LIMIT 1`,
@@ -340,23 +383,33 @@ export class FolioService {
         throw new ForbiddenException('Chỉ Quản lý khách sạn (MANAGER) mới có quyền xác minh phiếu thu Folio.');
       }
     }
-    settlement.status = 'VERIFIED';
-    settlement.verifiedAt = new Date();
-    await this.settlementRepo.save(settlement);
-    await this.postEntryOnce({
-      bookingId: settlement.bookingId,
-      hotelId: settlement.hotelId,
-      entryKind: FolioEntryKind.DESK_SETTLEMENT,
-      direction: 'PAYMENT',
-      amountVnd: Number(settlement.amountVnd),
-      sourceType: 'FOLIO_SETTLEMENT',
-      sourceId: String(settlement.id),
-      description: `Thanh toán tất toán Folio (${settlement.method} - ${settlement.providerRef})`,
-      actorId: actor.id,
-      approvedBy: actor.id,
-      idempotencyKey: `FOLIO_SETTLEMENT:${settlement.id}`,
-    });
-    return settlement;
+    const runVerify = async (em?: EntityManager) => {
+      const sRepo = em ? em.getRepository(FolioSettlement) : this.settlementRepo;
+      settlement.status = 'VERIFIED';
+      settlement.verifiedAt = new Date();
+      const saved = await sRepo.save(settlement);
+      await this.postEntryOnce(
+        {
+          bookingId: settlement.bookingId,
+          hotelId: settlement.hotelId,
+          entryKind: FolioEntryKind.DESK_SETTLEMENT,
+          direction: 'PAYMENT',
+          amountVnd: Number(settlement.amountVnd),
+          sourceType: 'FOLIO_SETTLEMENT',
+          sourceId: String(settlement.id),
+          description: `Thanh toán tất toán Folio (${settlement.method} - ${settlement.providerRef})`,
+          actorId: actor.id,
+          approvedBy: actor.id,
+          idempotencyKey: `FOLIO_SETTLEMENT:${settlement.id}`,
+        },
+        em,
+      );
+      return saved;
+    };
+    if (typeof this.dataSource?.transaction === 'function') {
+      return this.dataSource.transaction(async (em) => runVerify(em));
+    }
+    return runVerify();
   }
 
   async postFourEyesAdjustment(
@@ -376,53 +429,15 @@ export class FolioService {
     if (!actor?.id || actorRole === 'CUSTOMER' || actorRole === 'USER') {
       throw new ForbiddenException('CUSTOMER_ADJUSTMENT_FORBIDDEN: Khách hàng không được tự điều chỉnh Folio.');
     }
+    const approvalReqId = dto.approvalRequestId?.trim();
     const mgrId = dto.approvedByManagerId?.trim();
-    if ((!mgrId && !dto.approvalRequestId) || (mgrId && String(mgrId) === String(actor.id))) {
+    if (!approvalReqId || (mgrId && String(mgrId) === String(actor.id))) {
       throw new ForbiddenException(
-        'FOUR_EYES_ADJUSTMENT_REQUIRED: Điều chỉnh công nợ Folio bắt buộc phải có Quản lý phê duyệt độc lập (4-eyes).',
+        'FOUR_EYES_ADJUSTMENT_REQUIRED: Điều chỉnh công nợ Folio bắt buộc phải có quyết định phê duyệt thực tế (approvalRequestId) từ Quản lý độc lập (4-eyes), không chấp nhận chỉ gửi approvedByManagerId.',
       );
     }
     const folio = await this.folioRepo.findOne({ where: { id: String(folioId) } });
     if (!folio) throw new NotFoundException(`Folio #${folioId} không tồn tại.`);
-
-    let verifiedApproverId = mgrId || String(dto.approvalRequestId);
-    if (typeof this.dataSource?.query === 'function') {
-      if (actorRole !== 'ADMIN') {
-        const actorStaff = await this.dataSource.query(
-          `SELECT id FROM hotel_staff WHERE hotel_id = ? AND staff_user_id = ? AND status = 'ACTIVE' LIMIT 1`,
-          [folio.hotelId, actor.id],
-        );
-        if (!Array.isArray(actorStaff) || actorStaff.length === 0) {
-          throw new ForbiddenException('CROSS_HOTEL_FORBIDDEN: Nhân sự không thuộc khách sạn của sổ Folio này.');
-        }
-      }
-      if (dto.approvalRequestId) {
-        const [app] = await this.dataSource.query(
-          `SELECT id, hotel_id AS hotelId, booking_id AS bookingId, requested_by AS requestedBy,
-                  reviewed_by AS reviewedBy, amount, status FROM approval_requests WHERE id = ? LIMIT 1`,
-          [dto.approvalRequestId],
-        );
-        if (
-          !app || app.status !== 'APPROVED' || String(app.hotelId) !== String(folio.hotelId) ||
-          (app.bookingId && String(app.bookingId) !== String(folio.bookingId)) || !app.reviewedBy ||
-          String(app.reviewedBy) === String(actor.id) || String(app.requestedBy) === String(app.reviewedBy) ||
-          Math.round(Number(app.amount || 0)) !== Math.round(Number(dto.amountVnd || 0))
-        ) {
-          throw new ForbiddenException('INVALID_APPROVAL_DECISION: Quyết định phê duyệt không hợp lệ hoặc khác phạm vi.');
-        }
-        verifiedApproverId = String(app.reviewedBy);
-      } else if (mgrId) {
-        const mgrRows = await this.dataSource.query(
-          `SELECT hs.staff_user_id AS managerId FROM hotel_staff hs INNER JOIN users u ON u.id = hs.staff_user_id
-           WHERE hs.hotel_id = ? AND hs.staff_user_id = ? AND hs.staff_role = 'MANAGER'
-             AND hs.status = 'ACTIVE' AND u.status = 'ACTIVE' AND u.deleted_at IS NULL LIMIT 1`,
-          [folio.hotelId, mgrId],
-        );
-        if (!Array.isArray(mgrRows) || mgrRows.length === 0) {
-          throw new ForbiddenException('INVALID_MANAGER_APPROVAL: Người duyệt không phải Quản lý ACTIVE tại khách sạn này.');
-        }
-      }
-    }
 
     let effectiveDirection: 'DEBIT' | 'CREDIT' = dto.direction === 'DEBIT' ? 'DEBIT' : 'CREDIT';
     let effectiveAmount = dto.amountVnd;
@@ -444,20 +459,72 @@ export class FolioService {
       effectiveAmount = Number(origEntry.amountVnd);
     }
 
-    return this.postEntryOnce({
-      bookingId: folio.bookingId,
-      hotelId: folio.hotelId,
-      entryKind: dto.direction === 'REVERSAL' ? FolioEntryKind.REVERSAL : FolioEntryKind.ADJUSTMENT,
-      direction: effectiveDirection,
-      amountVnd: effectiveAmount,
-      sourceType: dto.approvalRequestId ? 'MANUAL_ADJUSTMENT_APPROVAL' : 'MANUAL_ADJUSTMENT',
-      sourceId: dto.approvalRequestId ? String(dto.approvalRequestId) : dto.commandId,
-      description: dto.reason,
-      actorId: actor.id,
-      approvedBy: verifiedApproverId,
-      reversesEntryId: dto.reversesEntryId || null,
-      idempotencyKey: `FOLIO_ADJ:${dto.commandId}`,
+    let verifiedApproverId = String(approvalReqId);
+    if (typeof this.dataSource?.query === 'function') {
+      if (actorRole !== 'ADMIN') {
+        const actorStaff = await this.dataSource.query(
+          `SELECT id FROM hotel_staff WHERE hotel_id = ? AND staff_user_id = ? AND status = 'ACTIVE' LIMIT 1`,
+          [folio.hotelId, actor.id],
+        );
+        if (!Array.isArray(actorStaff) || actorStaff.length === 0) {
+          throw new ForbiddenException('CROSS_HOTEL_FORBIDDEN: Nhân sự không thuộc khách sạn của sổ Folio này.');
+        }
+      }
+      const [app] = await this.dataSource.query(
+        `SELECT id, hotel_id AS hotelId, booking_id AS bookingId, requested_by AS requestedBy,
+                reviewed_by AS reviewedBy, amount, status FROM approval_requests WHERE id = ? LIMIT 1`,
+        [approvalReqId],
+      );
+      if (
+        !app ||
+        app.status !== 'APPROVED' ||
+        String(app.hotelId) !== String(folio.hotelId) ||
+        !app.bookingId ||
+        String(app.bookingId) !== String(folio.bookingId) ||
+        !app.reviewedBy ||
+        String(app.reviewedBy) === String(actor.id) ||
+        String(app.requestedBy) === String(app.reviewedBy) ||
+        Math.round(Number(app.amount || 0)) !== Math.round(Number(effectiveAmount || 0))
+      ) {
+        throw new ForbiddenException('INVALID_APPROVAL_DECISION: Quyết định phê duyệt không hợp lệ, không khớp booking/số tiền hoặc vi phạm Maker-Checker.');
+      }
+      verifiedApproverId = String(app.reviewedBy);
+    }
+
+    const priorConsumed = await this.entryRepo.findOne({
+      where: {
+        sourceType: 'MANUAL_ADJUSTMENT_APPROVAL',
+        sourceId: String(approvalReqId),
+      },
     });
+    if (priorConsumed && priorConsumed.idempotencyKey !== `FOLIO_ADJ:${dto.commandId}`) {
+      throw new ConflictException('APPROVAL_ALREADY_CONSUMED: Quyết định phê duyệt này đã được sử dụng cho một bút toán điều chỉnh khác.');
+    }
+
+    const executeAdjustment = async (em?: EntityManager) => {
+      return this.postEntryOnce(
+        {
+          bookingId: folio.bookingId,
+          hotelId: folio.hotelId,
+          entryKind: dto.direction === 'REVERSAL' ? FolioEntryKind.REVERSAL : FolioEntryKind.ADJUSTMENT,
+          direction: effectiveDirection,
+          amountVnd: effectiveAmount,
+          sourceType: 'MANUAL_ADJUSTMENT_APPROVAL',
+          sourceId: String(approvalReqId),
+          description: dto.reason,
+          actorId: actor.id,
+          approvedBy: verifiedApproverId,
+          reversesEntryId: dto.reversesEntryId || null,
+          idempotencyKey: `FOLIO_ADJ:${dto.commandId}`,
+        },
+        em,
+      );
+    };
+
+    if (typeof this.dataSource?.transaction === 'function') {
+      return this.dataSource.transaction(async (em) => executeAdjustment(em));
+    }
+    return executeAdjustment();
   }
 
   async assertCheckoutAllowed(bookingId: string, em?: EntityManager): Promise<Folio> {

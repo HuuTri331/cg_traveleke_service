@@ -20,6 +20,8 @@ import { BookingStatusLog } from '../bookings/entities/booking-status-log.entity
 import { BookingRoom } from '../bookings/entities/booking-room.entity';
 import { Room } from '../rooms/entities/room.entity';
 import { BookingHold } from '../inventory/entities/booking-hold.entity';
+import { BookingPriceQuote } from '../promotions/entities/booking-price-quote.entity';
+import { PromotionCampaign } from '../promotions/entities/promotion-campaign.entity';
 import { VnpayService } from './vnpay.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { OutboxService } from '../outbox/outbox.service';
@@ -179,7 +181,7 @@ export class PaymentsService {
           );
           return { RspCode: '00', Message: 'Confirm Success' };
         } else {
-          // Thất bại hoặc hủy giao dịch
+          // Thất bại hoặc hủy giao dịch -> đánh dấu cả PaymentTransaction = FAILED và Booking = PAYMENT_FAILED (cho phép thanh toán lại)
           payment.status = PaymentTransactionStatus.FAILED;
           payment.responseCode = vnpResponseCode;
           payment.transactionStatus = vnpTransactionStatus;
@@ -191,12 +193,64 @@ export class PaymentsService {
           payment.rawIpnResponse = queryParams;
           await manager.getRepository(PaymentTransaction).save(payment);
 
-          // Giải phóng hold
+          // Giải phóng hold để phòng trống lại cho tới khi khách bấm Thanh toán lại
           await this.inventoryService.releaseHold(
             booking.id,
             `Thanh toán thất bại (Mã lỗi VNPay: ${vnpResponseCode})`,
             manager,
           );
+
+          // Đồng bộ trạng thái đơn hàng sang PAYMENT_FAILED nếu đơn chưa từng thanh toán thành công
+          const alreadyPaidTx = await manager.getRepository(PaymentTransaction).findOne({
+            where: { bookingId: booking.id, status: PaymentTransactionStatus.PAID },
+          });
+          if (
+            !alreadyPaidTx &&
+            (booking.status === BookingStatus.PAYMENT_PENDING ||
+              booking.status === BookingStatus.PAYMENT_EXPIRED ||
+              booking.status === BookingStatus.PAYMENT_FAILED)
+          ) {
+            const prevStatus = booking.status;
+            booking.status = BookingStatus.PAYMENT_FAILED;
+            await manager.getRepository(Booking).save(booking);
+
+            // Tạm nhả ngân sách khuyến mãi đang giữ (sẽ được giữ lại khi khách bấm Thanh toán lại)
+            try {
+              const quoteRepo = manager.getRepository(BookingPriceQuote);
+              const campRepo = manager.getRepository(PromotionCampaign);
+              const quote = await quoteRepo.findOne({
+                where: { bookingId: booking.id, status: 'CONFIRMED' },
+              });
+              if (quote) {
+                quote.status = 'EXPIRED';
+                await quoteRepo.save(quote);
+                for (const applied of quote.appliedCampaigns || []) {
+                  const camp = await campRepo.findOne({
+                    where: { id: applied.campaignId },
+                    lock: { mode: 'pessimistic_write' },
+                  });
+                  if (camp) {
+                    const disc = Math.max(0, Math.round(Number(applied.discountAmount || 0)));
+                    camp.budgetReserved = Math.max(0, Number(camp.budgetReserved || 0) - disc);
+                    camp.redemptionsCount = Math.max(0, Number(camp.redemptionsCount || 0) - 1);
+                    await campRepo.save(camp);
+                  }
+                }
+              }
+            } catch {}
+
+            if (prevStatus !== BookingStatus.PAYMENT_FAILED) {
+              await manager.getRepository(BookingStatusLog).save(
+                manager.getRepository(BookingStatusLog).create({
+                  bookingId: booking.id,
+                  oldStatus: prevStatus,
+                  newStatus: BookingStatus.PAYMENT_FAILED,
+                  changedBy: booking.userId,
+                  note: `Giao dịch thanh toán VNPay thất bại (Mã phản hồi: ${vnpResponseCode})`,
+                }),
+              );
+            }
+          }
 
           await this.outboxService.addEvent(
             manager,
@@ -209,6 +263,7 @@ export class PaymentsService {
               paymentId: payment.id,
               responseCode: vnpResponseCode,
               userId: booking.userId,
+              hotelId: booking.hotelId,
             },
           );
 
@@ -220,39 +275,148 @@ export class PaymentsService {
   }
 
   /**
-   * Lấy trạng thái thanh toán của booking
+   * Lấy trạng thái thanh toán của booking (đồng thời chuẩn hóa trạng thái quá hạn hoặc đã thanh toán để chặn thanh toán lặp)
    */
   async getPaymentStatus(bookingId: string, userId: string) {
-    const booking = await this.bookingRepo.findOne({
+    let booking = await this.bookingRepo.findOne({
       where: { id: bookingId },
     });
     if (!booking) {
       throw new NotFoundException('Không tìm thấy đơn đặt phòng.');
     }
-    if (booking.userId !== userId) {
-      throw new ForbiddenException('Bạn không có quyền xem thông tin này.');
+    if (String(booking.userId) !== String(userId)) {
+      throw new ForbiddenException('Bạn không có quyền xem thông tin đơn đặt phòng này.');
     }
 
-    const latestPayment = await this.paymentRepo.findOne({
+    let latestPayment = await this.paymentRepo.findOne({
       where: { bookingId },
       order: { attemptNo: 'DESC' },
     });
 
-    const hold = await this.holdRepo.findOne({
+    let hold = await this.holdRepo.findOne({
       where: { bookingId },
     });
+
+    const now = new Date();
+    const isWindowPast =
+      booking.status === BookingStatus.PAYMENT_PENDING &&
+      latestPayment?.status === PaymentTransactionStatus.PENDING &&
+      ((latestPayment.gatewayExpireAt && new Date(latestPayment.gatewayExpireAt) <= now) ||
+        (hold?.holdExpiresAt && hold.status === 'HELD' && new Date(hold.holdExpiresAt) <= now));
+
+    // Nếu đã quá hạn thanh toán nhưng Worker 10s chưa kịp quét -> chủ động đối soát & chuyển PAYMENT_EXPIRED ngay lập tức
+    if (isWindowPast) {
+      try {
+        await this.reconcilePayment(bookingId);
+      } catch {}
+
+      await this.dataSource.transaction(async (manager) => {
+        const bTx = await manager.getRepository(Booking).findOne({
+          where: { id: bookingId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        const pTx = await manager.getRepository(PaymentTransaction).findOne({
+          where: { bookingId },
+          order: { attemptNo: 'DESC' },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (
+          bTx &&
+          bTx.status === BookingStatus.PAYMENT_PENDING &&
+          (!pTx || pTx.status === PaymentTransactionStatus.PENDING)
+        ) {
+          await this.inventoryService.releaseHold(
+            bookingId,
+            'Quá thời hạn thanh toán 20 phút (On-demand check)',
+            manager,
+          );
+          if (pTx && pTx.status === PaymentTransactionStatus.PENDING) {
+            pTx.status = PaymentTransactionStatus.EXPIRED;
+            pTx.expiredAt = new Date();
+            await manager.getRepository(PaymentTransaction).save(pTx);
+          }
+          bTx.status = BookingStatus.PAYMENT_EXPIRED;
+          await manager.getRepository(Booking).save(bTx);
+          await manager.getRepository(BookingStatusLog).save(
+            manager.getRepository(BookingStatusLog).create({
+              bookingId: bTx.id,
+              oldStatus: BookingStatus.PAYMENT_PENDING,
+              newStatus: BookingStatus.PAYMENT_EXPIRED,
+              changedBy: userId,
+              note: 'Đơn hàng quá thời hạn thanh toán 20 phút',
+            }),
+          );
+        }
+      });
+
+      booking = (await this.bookingRepo.findOne({ where: { id: bookingId } })) || booking;
+      latestPayment = await this.paymentRepo.findOne({
+        where: { bookingId },
+        order: { attemptNo: 'DESC' },
+      });
+      hold = await this.holdRepo.findOne({ where: { bookingId } });
+    }
+
+    const paidTxCandidate =
+      latestPayment?.status === PaymentTransactionStatus.PAID
+        ? latestPayment
+        : await this.paymentRepo.findOne({
+            where: { bookingId, status: PaymentTransactionStatus.PAID },
+            order: { attemptNo: 'DESC' },
+          });
+    const paidTx =
+      paidTxCandidate?.status === PaymentTransactionStatus.PAID ? paidTxCandidate : null;
+
+    const isAlreadyPaid =
+      Boolean(paidTx) ||
+      [
+        BookingStatus.PENDING,
+        BookingStatus.CONFIRMED,
+        BookingStatus.CHECKED_IN,
+        BookingStatus.COMPLETED,
+        BookingStatus.NO_SHOW,
+        BookingStatus.CLOSED_NO_SHOW,
+      ].includes(booking.status);
+
+    const canResumePayment =
+      !isAlreadyPaid &&
+      booking.status === BookingStatus.PAYMENT_PENDING &&
+      latestPayment?.status === PaymentTransactionStatus.PENDING &&
+      Boolean(latestPayment.gatewayExpireAt && new Date(latestPayment.gatewayExpireAt) > now);
+
+    const canRetryExpiredPayment =
+      !isAlreadyPaid &&
+      (booking.status === BookingStatus.PAYMENT_EXPIRED ||
+        booking.status === BookingStatus.PAYMENT_FAILED ||
+        latestPayment?.status === PaymentTransactionStatus.EXPIRED ||
+        latestPayment?.status === PaymentTransactionStatus.FAILED) &&
+      booking.status !== BookingStatus.CANCELLED &&
+      booking.status !== BookingStatus.REJECTED &&
+      Boolean(!booking.checkOutAt || new Date(booking.checkOutAt) > now);
+
+    const bookingRoom = await this.bookingRoomRepo.findOne({ where: { bookingId } });
 
     return {
       bookingId: booking.id,
       bookingCode: booking.bookingCode,
+      hotelId: booking.hotelId,
+      roomId: bookingRoom?.roomId || null,
+      checkInAt: booking.checkInAt?.toISOString() || null,
+      checkOutAt: booking.checkOutAt?.toISOString() || null,
+      totalGuests: booking.totalGuests,
+      roomCount: booking.requestedRoomCount,
       bookingStatus: booking.status,
-      paymentStatus: latestPayment?.status || 'NOT_FOUND',
+      paymentStatus: paidTx ? PaymentTransactionStatus.PAID : latestPayment?.status || 'NOT_FOUND',
       holdStatus: hold?.status || null,
       holdExpiresAt: hold?.holdExpiresAt?.toISOString() || null,
       paymentCutoffAt: latestPayment?.gatewayExpireAt?.toISOString() || null,
       estimatedTotal: Number(booking.estimatedTotal),
       latestAttemptNo: latestPayment?.attemptNo || 0,
-      vnpTransactionNo: latestPayment?.vnpTransactionNo || null,
+      vnpTransactionNo: paidTx?.vnpTransactionNo || latestPayment?.vnpTransactionNo || null,
+      paidAt: paidTx?.paidAt?.toISOString() || null,
+      isAlreadyPaid,
+      canResumePayment,
+      canRetryExpiredPayment,
     };
   }
 
@@ -275,11 +439,15 @@ export class PaymentsService {
     }
 
     // Resource Authorization Check (Section 8 & 9)
-    if (user && this.bookingAccessService) {
-      await this.bookingAccessService.assertCanView(
-        { userId: booking.userId, hotelId: booking.hotelId },
-        user,
-      );
+    if (user) {
+      if (this.bookingAccessService) {
+        await this.bookingAccessService.assertCanView(
+          { userId: booking.userId, hotelId: booking.hotelId },
+          user,
+        );
+      } else if (user.role === 'CUSTOMER' && String(booking.userId) !== String(user.id)) {
+        throw new ForbiddenException('Bạn không có quyền truy cập thông tin đơn đặt phòng này.');
+      }
     }
 
     const hold = await this.holdRepo.findOne({
