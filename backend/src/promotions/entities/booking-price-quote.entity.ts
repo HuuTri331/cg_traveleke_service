@@ -87,6 +87,9 @@ export class BookingPriceQuote {
     discountAmount: number;
   }> | null;
 
+  @Column({ name: 'ticket_lines_json', type: 'simple-json', nullable: true })
+  ticketLinesJson?: Array<Record<string, unknown>> | null;
+
   @Column({ type: 'varchar', length: 20, default: 'ACTIVE' })
   status!: 'ACTIVE' | 'CONFIRMED' | 'EXPIRED' | 'SUPERSEDED';
 

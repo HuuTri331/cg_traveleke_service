@@ -2,7 +2,9 @@ import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsNumber,
@@ -12,11 +14,66 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
+  ValidateNested,
 } from 'class-validator';
 
 import { RoomServiceTier, RoomStatus } from '../entities/room.entity';
+import type {
+  RoomServiceOfferMode,
+  RoomServiceQuotaCycle,
+} from '../room-service-tier-policy';
 
 const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+
+export class RoomServiceTierAssignmentDto {
+  @Type(() => Number)
+  @IsInt({ message: 'Mã dịch vụ (serviceId) phải là số nguyên dương' })
+  @Min(1, { message: 'Mã dịch vụ (serviceId) phải từ 1 trở lên' })
+  serviceId!: number;
+
+  @IsIn(
+    ['NOT_OFFERED', 'GLOBAL_INCLUDED', 'INCLUDED_ALL', 'INCLUDED_QUOTA', 'PAID_ADDON'],
+    {
+      message:
+        'Chế độ dịch vụ (offerMode) phải là NOT_OFFERED, GLOBAL_INCLUDED, INCLUDED_ALL, INCLUDED_QUOTA hoặc PAID_ADDON',
+    },
+  )
+  offerMode!: RoomServiceOfferMode;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Số suất đã bao gồm (includedQuantity) phải là số nguyên' })
+  @Min(1, { message: 'Số suất đã bao gồm (includedQuantity) phải từ 1 trở lên' })
+  @Max(100, { message: 'Số suất đã bao gồm (includedQuantity) tối đa 100' })
+  includedQuantity?: number | null;
+
+  @IsOptional()
+  @IsIn(['PER_NIGHT', 'PER_STAY', 'UNLIMITED'], {
+    message: 'Chu kỳ định mức (quotaCycle) phải là PER_NIGHT, PER_STAY hoặc UNLIMITED',
+  })
+  quotaCycle?: RoomServiceQuotaCycle | null;
+
+  @IsOptional()
+  @IsBoolean({ message: 'allowExtraPurchase phải là kiểu boolean' })
+  allowExtraPurchase?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber(
+    { maxDecimalPlaces: 2 },
+    { message: 'Giá riêng theo hạng phòng (customPrice) phải là số hợp lệ' },
+  )
+  @Min(0, { message: 'Giá riêng theo hạng phòng không được âm' })
+  customPrice?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Giới hạn số lượng tối đa (maxQuantityOverride) phải là số nguyên' })
+  @Min(1)
+  @Max(200)
+  maxQuantityOverride?: number | null;
+}
 
 export class CreateRoomDto {
   @IsOptional()
@@ -24,6 +81,7 @@ export class CreateRoomDto {
     message: 'Phân hạng dịch vụ phòng (serviceTier) phải là ECONOMY, STANDARD hoặc VIP',
   })
   serviceTier?: RoomServiceTier;
+
   @IsNotEmpty({ message: 'Khách sạn (hotelId) không được để trống' })
   @Type(() => Number)
   @IsInt({ message: 'Khách sạn (hotelId) phải là số nguyên dương' })
@@ -143,16 +201,27 @@ export class CreateRoomDto {
   })
   status?: RoomStatus;
 
+  /**
+   * Cấu hình quyền lợi dịch vụ theo hạng phòng (Miễn phí chung + Đã gồm/Định mức theo hạng + Bán thêm).
+   * Khi truyền `serviceAssignments`, không bắt buộc truyền `serviceIds` cũ.
+   */
+  @IsOptional()
+  @IsArray({ message: 'Cấu hình dịch vụ theo hạng (serviceAssignments) phải là mảng' })
+  @ValidateNested({ each: true })
+  @Type(() => RoomServiceTierAssignmentDto)
+  serviceAssignments?: RoomServiceTierAssignmentDto[];
+
+  @ValidateIf((o: CreateRoomDto) => !Array.isArray(o.serviceAssignments))
   @IsNotEmpty({
     message:
-      'Khi tạo mới loại phòng, bắt buộc phải đưa ít nhất 1 dịch vụ vào trong phòng (dịch vụ miễn phí đi kèm hoặc gói dịch vụ trả thêm tiền).',
+      'Khi tạo mới loại phòng, bắt buộc phải cấu hình quyền lợi dịch vụ cho phòng.',
   })
   @IsArray({ message: 'Danh sách dịch vụ (serviceIds) phải là một mảng' })
   @ArrayMinSize(1, {
     message:
-      'Khi tạo mới loại phòng, bắt buộc phải chọn ít nhất 1 dịch vụ trong phòng (dịch vụ miễn phí đi kèm hoặc gói dịch vụ trả thêm tiền).',
+      'Khi tạo mới loại phòng, bắt buộc phải chọn ít nhất 1 dịch vụ trong phòng.',
   })
   @Type(() => Number)
   @IsInt({ each: true, message: 'ID dịch vụ phải là số nguyên' })
-  serviceIds!: number[];
+  serviceIds?: number[];
 }

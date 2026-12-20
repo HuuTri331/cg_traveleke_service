@@ -18,6 +18,7 @@ export enum RoomUnitOperationalStatus {
 export enum RoomUnitHousekeepingState {
   READY = 'READY',
   CLEAN = 'CLEAN',
+  CLEANING = 'CLEANING',
   DIRTY = 'DIRTY',
   INSPECTION_PENDING = 'INSPECTION_PENDING',
   DO_NOT_DISTURB = 'DO_NOT_DISTURB',
@@ -90,6 +91,15 @@ export class RoomUnit {
 
   @Column({ name: 'last_cleaned_at', type: 'datetime', nullable: true })
   lastCleanedAt!: Date | null;
+
+  @Column({ name: 'cleaning_started_at', type: 'datetime', nullable: true })
+  cleaningStartedAt?: Date | null;
+
+  @Column({ name: 'cleaning_expected_ready_at', type: 'datetime', nullable: true })
+  cleaningExpectedReadyAt?: Date | null;
+
+  @Column({ name: 'last_checked_out_at', type: 'datetime', nullable: true })
+  lastCheckedOutAt?: Date | null;
 
   @Column({ name: 'last_inspected_at', type: 'datetime', nullable: true })
   lastInspectedAt!: Date | null;

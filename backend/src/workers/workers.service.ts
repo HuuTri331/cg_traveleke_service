@@ -1,6 +1,6 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
-import { DataSource, EntityManager, LessThanOrEqual } from 'typeorm';
+import { DataSource, EntityManager, In, LessThanOrEqual } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service';
 import { MailService } from '../mail/mail.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
@@ -27,13 +27,23 @@ import {
   PromotionRefundIntent,
   RefundIntentStatus,
 } from '../promotions/entities/promotion-refund-intent.entity';
+import {
+  AUTO_CANCEL_UNPAID_2H_TAG,
+  BookingAbuseGuardService,
+  MAX_ABANDONED_HOLD_STRIKES,
+  UNPAID_ABANDON_CANCEL_MS,
+} from '../payments/services/booking-abuse-guard.service';
+import { BOOKING_DOMAIN_EVENTS } from '../common/events/booking-domain-event-registry';
+import { PostCheckoutCleaningService } from '../housekeeping/post-checkout-cleaning.service';
 
 @Injectable()
 export class WorkersService {
   private readonly logger = new Logger(WorkersService.name);
   private isProcessingOutbox = false;
   private isProcessingExpiry = false;
+  private isProcessingTwoHourCancel = false;
   private isProcessingReconciliation = false;
+  private isProcessingHousekeepingAlert = false;
 
   constructor(
     private readonly outboxService: OutboxService,
@@ -47,6 +57,10 @@ export class WorkersService {
     private readonly bookingAssignmentService: BookingAssignmentService,
     private readonly guestWorkService: GuestWorkService,
     private readonly promotionsService: PromotionsService,
+    @Optional()
+    private readonly abuseGuardService?: BookingAbuseGuardService,
+    @Optional()
+    private readonly postCheckoutCleaningService?: PostCheckoutCleaningService,
   ) {}
 
   /**
@@ -143,6 +157,17 @@ export class WorkersService {
 
             case 'service_request.created':
               await this.guestWorkService.createTaskFromServiceRequest(payload, payload.actor);
+              break;
+
+            case BOOKING_DOMAIN_EVENTS.ROOM_CHECKOUT_CONFIRMED_V1:
+              if (this.postCheckoutCleaningService && payload.unitId) {
+                await this.postCheckoutCleaningService.executePostCheckoutCleaningBuffer({
+                  hotelId: String(payload.hotelId),
+                  bookingId: String(payload.bookingId),
+                  unitIds: [String(payload.unitId)],
+                  checkedOutAt: payload.checkedOutAt ? new Date(payload.checkedOutAt) : new Date(),
+                });
+              }
               break;
 
             case 'booking.assignment.requested': {
@@ -450,6 +475,23 @@ export class WorkersService {
     }
   }
 
+  /**
+   * 2B. HOUSEKEEPING 70-MINUTE OVERDUE ALERT SWEEPER
+   * Giám sát các phòng đang dọn vệ sinh vượt quá 70 phút (> 70 phút) mà chưa READY -> Báo Quản lý khách sạn đúng 1 lần.
+   */
+  @Interval(30000)
+  async sweepOverdueHousekeeping70Minutes() {
+    if (this.isProcessingHousekeepingAlert || !this.postCheckoutCleaningService) return;
+    this.isProcessingHousekeepingAlert = true;
+    try {
+      await this.postCheckoutCleaningService.sweepOverdue70MinuteCleaningTasks(new Date());
+    } catch (err: any) {
+      this.logger.warn(`[Housekeeping70mSweeper] Lỗi quét cảnh báo dọn phòng: ${err?.message}`);
+    } finally {
+      this.isProcessingHousekeepingAlert = false;
+    }
+  }
+
   private async handleExpiredHold(hold: BookingHold) {
     const bookingId = hold.bookingId;
 
@@ -487,6 +529,7 @@ export class WorkersService {
     }
 
     // Nếu QueryDr xác nhận chưa trả tiền hoặc không có payment -> Release Hold an toàn
+    let expiredBookingUserId: string | null = null;
     await this.dataSource.transaction(async (manager: EntityManager) => {
       // 1. Release hold
       await this.inventoryService.releaseHold(
@@ -509,6 +552,7 @@ export class WorkersService {
       });
 
       if (booking && booking.status === BookingStatus.PAYMENT_PENDING) {
+        expiredBookingUserId = booking.userId ? String(booking.userId) : null;
         booking.status = BookingStatus.PAYMENT_EXPIRED;
         await manager.getRepository(Booking).save(booking);
 
@@ -577,6 +621,134 @@ export class WorkersService {
     this.logger.log(
       `[Expiry Sweeper] Đã release hold và cập nhật PAYMENT_EXPIRED cho booking ${bookingId}.`,
     );
+
+    // Nếu khách đã lặp lại 3 lần đứng ở trang thanh toán chờ hết giờ trên đơn này -> Chuyển REJECTED, khóa 30 phút & đá khỏi Login!
+    if (
+      this.abuseGuardService &&
+      expiredBookingUserId &&
+      (payment?.attemptNo || 1) >= MAX_ABANDONED_HOLD_STRIKES
+    ) {
+      await this.abuseGuardService
+        .evaluatePostAbandonmentStrike(
+          expiredBookingUserId,
+          bookingId,
+          'THIRD_EXPIRED_ATTEMPT_ON_BOOKING',
+        )
+        .catch((err) =>
+          this.logger.warn(`[Expiry Sweeper] Lỗi kiểm tra vi phạm lần 3: ${err?.message || err}`),
+        );
+    }
+  }
+
+  /**
+   * 2B. TWO-HOUR UNPAID ABANDONMENT SWEEPER
+   * Chạy mỗi 15 giây: Các đơn PAYMENT_EXPIRED / PAYMENT_FAILED quá 2 tiếng khách không chịu thanh toán lại
+   * -> Bắt buộc đưa về trạng thái CANCELLED, đảm bảo giải phóng phòng trống và xét vi phạm lặp lại 3 lần -> REJECTED + khóa 30 phút!
+   */
+  @Interval(15000)
+  async sweepAbandonedUnpaidBookings() {
+    if (this.isProcessingTwoHourCancel) return;
+    this.isProcessingTwoHourCancel = true;
+
+    try {
+      const twoHoursAgo = new Date(Date.now() - UNPAID_ABANDON_CANCEL_MS);
+      const staleBookings = await this.dataSource.getRepository(Booking).find({
+        where: {
+          status: In([BookingStatus.PAYMENT_EXPIRED, BookingStatus.PAYMENT_FAILED]),
+          createdAt: LessThanOrEqual(twoHoursAgo),
+        },
+        take: 20,
+      });
+
+      for (const stale of staleBookings) {
+        const paidOrRefundTx = await this.dataSource.getRepository(PaymentTransaction).findOne({
+          where: {
+            bookingId: stale.id,
+            status: In([
+              PaymentTransactionStatus.PAID,
+              PaymentTransactionStatus.PAID_REQUIRES_REVIEW,
+              PaymentTransactionStatus.REFUND_PENDING,
+              PaymentTransactionStatus.REFUNDED,
+            ]),
+          },
+        });
+        if (paidOrRefundTx) continue;
+
+        let cancelledNow = false;
+        let oldSt: string = stale.status;
+
+        await this.dataSource.transaction(async (manager: EntityManager) => {
+          const bLocked = await manager.getRepository(Booking).findOne({
+            where: { id: stale.id },
+            lock: { mode: 'pessimistic_write' },
+          });
+          if (
+            !bLocked ||
+            (bLocked.status !== BookingStatus.PAYMENT_EXPIRED &&
+              bLocked.status !== BookingStatus.PAYMENT_FAILED)
+          ) {
+            return;
+          }
+
+          oldSt = bLocked.status;
+          const now = new Date();
+          await this.inventoryService
+            .releaseHold(
+              bLocked.id,
+              `${AUTO_CANCEL_UNPAID_2H_TAG} Quá 2 giờ không thanh toán lại`,
+              manager,
+            )
+            .catch(() => null);
+
+          bLocked.status = BookingStatus.CANCELLED;
+          bLocked.cancelledAt = now;
+          await manager.getRepository(Booking).save(bLocked);
+
+          await manager.getRepository(BookingStatusLog).save(
+            manager.getRepository(BookingStatusLog).create({
+              bookingId: bLocked.id,
+              oldStatus: oldSt,
+              newStatus: BookingStatus.CANCELLED,
+              changedBy: null,
+              actorType: 'SYSTEM',
+              note: `${AUTO_CANCEL_UNPAID_2H_TAG} Tự động hủy đơn do quá 2 giờ khách hàng không hoàn tất thanh toán`,
+            }),
+          );
+          cancelledNow = true;
+        });
+
+        if (cancelledNow) {
+          this.realtimeGateway.emitBookingStatusChanged({
+            id: stale.id,
+            bookingCode: stale.bookingCode,
+            hotelId: stale.hotelId,
+            userId: stale.userId,
+            oldStatus: oldSt,
+            newStatus: BookingStatus.CANCELLED,
+            changedAt: new Date().toISOString(),
+            note: 'Tự động hủy đơn do quá 2 giờ không thanh toán',
+          });
+          if (stale.hotelId) {
+            this.realtimeGateway.emitInventoryUpdated({
+              roomId: 'ALL',
+              hotelId: String(stale.hotelId),
+            });
+          }
+
+          if (this.abuseGuardService && stale.userId) {
+            await this.abuseGuardService.evaluatePostAbandonmentStrike(
+              String(stale.userId),
+              String(stale.id),
+              'TWO_HOUR_UNPAID_AUTO_CANCELLED',
+            );
+          }
+        }
+      }
+    } catch (err: any) {
+      this.logger.error(`[2H Cancel Sweeper] Lỗi quét đơn quá hạn 2 giờ: ${err.message}`);
+    } finally {
+      this.isProcessingTwoHourCancel = false;
+    }
   }
 
   /**

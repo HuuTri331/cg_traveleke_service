@@ -72,6 +72,11 @@ export class RoomsController {
     return this.roomsService.search(query);
   }
 
+  @Get('hotel/:hotelId/service-policy-context')
+  getHotelServicePolicyContext(@Param('hotelId') hotelId: string) {
+    return this.roomsService.getHotelServicePolicyContext(hotelId);
+  }
+
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.roomsService.findOne(id);

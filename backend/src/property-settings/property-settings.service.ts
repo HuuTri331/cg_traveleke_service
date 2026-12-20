@@ -25,6 +25,7 @@ export interface UpdateHotelBusinessSettingDto {
   allowGuestRoomNumberReveal?: boolean;
   freeEarlyCheckinMinutes?: number;
   freeLateCheckoutMinutes?: number;
+  minIncludedServices?: number;
   expectedVersion?: number;
   version?: number;
 }
@@ -79,6 +80,7 @@ export class PropertySettingsService {
       ianaTimezone: internal.ianaTimezone,
       locale: internal.locale,
       currency: internal.currency,
+      minIncludedServices: internal.minIncludedServices ?? 3,
       standardCheckInTime: '14:00',
       standardCheckOutTime: '12:00',
     };
@@ -92,12 +94,14 @@ export class PropertySettingsService {
         const rows = await this.dataSource.query(
           `SELECT hotel_id AS hotelId, iana_timezone AS ianaTimezone, locale, currency, cutoff_time AS cutoffTime,
                   require_room_inspection AS requireRoomInspection, allow_guest_room_number_reveal AS allowGuestRoomNumberReveal,
-                  free_early_checkin_minutes AS freeEarlyCheckinMinutes, free_late_checkout_minutes AS freeLateCheckoutMinutes, version
+                  free_early_checkin_minutes AS freeEarlyCheckinMinutes, free_late_checkout_minutes AS freeLateCheckoutMinutes,
+                  min_included_services AS minIncludedServices, version
            FROM hotel_business_settings WHERE hotel_id = ? LIMIT 1`,
           [key],
         );
         if (Array.isArray(rows) && rows.length > 0) {
           const r = rows[0];
+          const rawMin = Number(r.minIncludedServices ?? 3);
           return {
             hotelId: String(r.hotelId),
             ianaTimezone: r.ianaTimezone || DEFAULT_PROPERTY_TIMEZONE,
@@ -108,13 +112,42 @@ export class PropertySettingsService {
             allowGuestRoomNumberReveal: Boolean(Number(r.allowGuestRoomNumberReveal ?? 0)),
             freeEarlyCheckinMinutes: Number(r.freeEarlyCheckinMinutes ?? 60),
             freeLateCheckoutMinutes: Number(r.freeLateCheckoutMinutes ?? 30),
+            minIncludedServices: (rawMin === 2 ? 2 : 3) as 2 | 3,
             version: Number(r.version ?? 1),
           };
         }
       } catch {
-        // Fallback safely
+        // Fallback if min_included_services column not yet synced or DB mock
+        try {
+          const rowsLegacy = await this.dataSource.query(
+            `SELECT hotel_id AS hotelId, iana_timezone AS ianaTimezone, locale, currency, cutoff_time AS cutoffTime,
+                    require_room_inspection AS requireRoomInspection, allow_guest_room_number_reveal AS allowGuestRoomNumberReveal,
+                    free_early_checkin_minutes AS freeEarlyCheckinMinutes, free_late_checkout_minutes AS freeLateCheckoutMinutes, version
+             FROM hotel_business_settings WHERE hotel_id = ? LIMIT 1`,
+            [key],
+          );
+          if (Array.isArray(rowsLegacy) && rowsLegacy.length > 0) {
+            const r = rowsLegacy[0];
+            return {
+              hotelId: String(r.hotelId),
+              ianaTimezone: r.ianaTimezone || DEFAULT_PROPERTY_TIMEZONE,
+              locale: r.locale || DEFAULT_PROPERTY_LOCALE,
+              currency: r.currency || DEFAULT_PROPERTY_CURRENCY,
+              cutoffTime: r.cutoffTime || '04:00:00',
+              requireRoomInspection: Boolean(Number(r.requireRoomInspection ?? 1)),
+              allowGuestRoomNumberReveal: Boolean(Number(r.allowGuestRoomNumberReveal ?? 0)),
+              freeEarlyCheckinMinutes: Number(r.freeEarlyCheckinMinutes ?? 60),
+              freeLateCheckoutMinutes: Number(r.freeLateCheckoutMinutes ?? 30),
+              minIncludedServices: 3 as 2 | 3,
+              version: Number(r.version ?? 1),
+            };
+          }
+        } catch {
+          // Fallback safely
+        }
       }
     }
+    const cachedMin = Number(cached?.minIncludedServices ?? 3);
     return {
       hotelId: key,
       ianaTimezone: cached?.ianaTimezone || DEFAULT_PROPERTY_TIMEZONE,
@@ -125,6 +158,7 @@ export class PropertySettingsService {
       allowGuestRoomNumberReveal: cached?.allowGuestRoomNumberReveal ?? false,
       freeEarlyCheckinMinutes: cached?.freeEarlyCheckinMinutes ?? 60,
       freeLateCheckoutMinutes: cached?.freeLateCheckoutMinutes ?? 30,
+      minIncludedServices: (cachedMin === 2 ? 2 : 3) as 2 | 3,
       version: cached?.version ?? 1,
     };
   }
@@ -158,6 +192,16 @@ export class PropertySettingsService {
     if (!/^\d{2}:\d{2}(:\d{2})?$/.test(cutoffTime)) {
       throw new BadRequestException('cutoffTime phải có định dạng HH:mm hoặc HH:mm:ss.');
     }
+    if (dto.minIncludedServices !== undefined && dto.minIncludedServices !== 2 && dto.minIncludedServices !== 3) {
+      throw new BadRequestException(
+        'Mức dịch vụ đã bao gồm tối thiểu (minIncludedServices) chỉ cho phép đặt 2 hoặc 3.',
+      );
+    }
+    const resolvedMinIncluded: 2 | 3 =
+      dto.minIncludedServices !== undefined
+        ? (dto.minIncludedServices as 2 | 3)
+        : (current.minIncludedServices ?? 3);
+
     const updated = {
       hotelId: key,
       ianaTimezone,
@@ -168,38 +212,73 @@ export class PropertySettingsService {
       allowGuestRoomNumberReveal: dto.allowGuestRoomNumberReveal ?? current.allowGuestRoomNumberReveal,
       freeEarlyCheckinMinutes: dto.freeEarlyCheckinMinutes ?? current.freeEarlyCheckinMinutes,
       freeLateCheckoutMinutes: dto.freeLateCheckoutMinutes ?? current.freeLateCheckoutMinutes,
+      minIncludedServices: resolvedMinIncluded,
       version: current.version + 1,
     };
     if (this.dataSource && typeof this.dataSource.query === 'function') {
-      await this.dataSource.query(
-        `INSERT INTO hotel_business_settings (
-           hotel_id, iana_timezone, locale, currency, cutoff_time,
-           require_room_inspection, allow_guest_room_number_reveal,
-           free_early_checkin_minutes, free_late_checkout_minutes, version
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           iana_timezone = VALUES(iana_timezone),
-           locale = VALUES(locale),
-           currency = VALUES(currency),
-           cutoff_time = VALUES(cutoff_time),
-           require_room_inspection = VALUES(require_room_inspection),
-           allow_guest_room_number_reveal = VALUES(allow_guest_room_number_reveal),
-           free_early_checkin_minutes = VALUES(free_early_checkin_minutes),
-           free_late_checkout_minutes = VALUES(free_late_checkout_minutes),
-           version = version + 1`,
-        [
-          key,
-          updated.ianaTimezone,
-          updated.locale,
-          updated.currency,
-          updated.cutoffTime,
-          updated.requireRoomInspection ? 1 : 0,
-          updated.allowGuestRoomNumberReveal ? 1 : 0,
-          updated.freeEarlyCheckinMinutes,
-          updated.freeLateCheckoutMinutes,
-          updated.version,
-        ],
-      );
+      try {
+        await this.dataSource.query(
+          `INSERT INTO hotel_business_settings (
+             hotel_id, iana_timezone, locale, currency, cutoff_time,
+             require_room_inspection, allow_guest_room_number_reveal,
+             free_early_checkin_minutes, free_late_checkout_minutes, version, min_included_services
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE
+             iana_timezone = VALUES(iana_timezone),
+             locale = VALUES(locale),
+             currency = VALUES(currency),
+             cutoff_time = VALUES(cutoff_time),
+             require_room_inspection = VALUES(require_room_inspection),
+             allow_guest_room_number_reveal = VALUES(allow_guest_room_number_reveal),
+             free_early_checkin_minutes = VALUES(free_early_checkin_minutes),
+             free_late_checkout_minutes = VALUES(free_late_checkout_minutes),
+             min_included_services = VALUES(min_included_services),
+             version = version + 1`,
+          [
+            key,
+            updated.ianaTimezone,
+            updated.locale,
+            updated.currency,
+            updated.cutoffTime,
+            updated.requireRoomInspection ? 1 : 0,
+            updated.allowGuestRoomNumberReveal ? 1 : 0,
+            updated.freeEarlyCheckinMinutes,
+            updated.freeLateCheckoutMinutes,
+            updated.version,
+            updated.minIncludedServices,
+          ],
+        );
+      } catch {
+        await this.dataSource.query(
+          `INSERT INTO hotel_business_settings (
+             hotel_id, iana_timezone, locale, currency, cutoff_time,
+             require_room_inspection, allow_guest_room_number_reveal,
+             free_early_checkin_minutes, free_late_checkout_minutes, version
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE
+             iana_timezone = VALUES(iana_timezone),
+             locale = VALUES(locale),
+             currency = VALUES(currency),
+             cutoff_time = VALUES(cutoff_time),
+             require_room_inspection = VALUES(require_room_inspection),
+             allow_guest_room_number_reveal = VALUES(allow_guest_room_number_reveal),
+             free_early_checkin_minutes = VALUES(free_early_checkin_minutes),
+             free_late_checkout_minutes = VALUES(free_late_checkout_minutes),
+             version = version + 1`,
+          [
+            key,
+            updated.ianaTimezone,
+            updated.locale,
+            updated.currency,
+            updated.cutoffTime,
+            updated.requireRoomInspection ? 1 : 0,
+            updated.allowGuestRoomNumberReveal ? 1 : 0,
+            updated.freeEarlyCheckinMinutes,
+            updated.freeLateCheckoutMinutes,
+            updated.version,
+          ],
+        );
+      }
       this.inMemorySettings.delete(key);
       return this.getHotelSettings(key);
     }

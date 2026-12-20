@@ -72,6 +72,16 @@ export class ServicesController {
     return this.servicesService.getRoomServiceById(id);
   }
 
+  @Post('room-services/:id/policy-impact')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN', 'EMPLOYEE')
+  previewServicePolicyImpact(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateRoomServiceDto,
+  ) {
+    return this.servicesService.previewServicePolicyImpact(id, dto);
+  }
+
   @Get('stats')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('ADMIN', 'EMPLOYEE')

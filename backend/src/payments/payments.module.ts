@@ -2,6 +2,7 @@ import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { PaymentTransaction } from './entities/payment-transaction.entity';
 import { Booking } from '../bookings/entities/booking.entity';
+import { BookingOrderTicket } from '../bookings/entities/booking-order-ticket.entity';
 import { BookingStatusLog } from '../bookings/entities/booking-status-log.entity';
 import { BookingRoom } from '../bookings/entities/booking-room.entity';
 import { Room } from '../rooms/entities/room.entity';
@@ -20,12 +21,15 @@ import { PaymentAttemptService } from './services/payment-attempt.service';
 import { PaymentFinalizerService } from './services/payment-finalizer.service';
 import { PaymentReconciliationService } from './services/payment-reconciliation.service';
 import { RefundService } from './services/refund.service';
+import { BookingAbuseGuardService } from './services/booking-abuse-guard.service';
+import { MultiRoomInvoiceService } from './services/multi-room-invoice.service';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([
       PaymentTransaction,
       Booking,
+      BookingOrderTicket,
       BookingStatusLog,
       BookingRoom,
       Room,
@@ -42,19 +46,23 @@ import { RefundService } from './services/refund.service';
     PaymentsService,
     VnpayService,
     CheckoutService,
+    MultiRoomInvoiceService,
     PaymentAttemptService,
     PaymentFinalizerService,
     PaymentReconciliationService,
     RefundService,
+    BookingAbuseGuardService,
   ],
   exports: [
     PaymentsService,
     VnpayService,
     CheckoutService,
+    MultiRoomInvoiceService,
     PaymentAttemptService,
     PaymentFinalizerService,
     PaymentReconciliationService,
     RefundService,
+    BookingAbuseGuardService,
   ],
 })
 export class PaymentsModule {}

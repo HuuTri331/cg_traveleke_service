@@ -38,6 +38,12 @@ import { PaymentAttemptService } from './services/payment-attempt.service';
 import { PaymentFinalizerService } from './services/payment-finalizer.service';
 import { PaymentReconciliationService } from './services/payment-reconciliation.service';
 import { RefundService } from './services/refund.service';
+import {
+  AUTO_CANCEL_UNPAID_2H_TAG,
+  BookingAbuseGuardService,
+  MAX_ABANDONED_HOLD_STRIKES,
+  UNPAID_ABANDON_CANCEL_MS,
+} from './services/booking-abuse-guard.service';
 
 @Injectable()
 export class PaymentsService {
@@ -73,6 +79,8 @@ export class PaymentsService {
     private readonly realtimeGateway?: RealtimeGateway,
     @Optional()
     private readonly redisLockService?: RedisLockService,
+    @Optional()
+    private readonly abuseGuardService?: BookingAbuseGuardService,
   ) {}
 
   /**
@@ -278,6 +286,10 @@ export class PaymentsService {
    * Lấy trạng thái thanh toán của booking (đồng thời chuẩn hóa trạng thái quá hạn hoặc đã thanh toán để chặn thanh toán lặp)
    */
   async getPaymentStatus(bookingId: string, userId: string) {
+    if (this.abuseGuardService) {
+      await this.abuseGuardService.assertUserNotSuspended(userId);
+    }
+
     let booking = await this.bookingRepo.findOne({
       where: { id: bookingId },
     });
@@ -354,6 +366,74 @@ export class PaymentsService {
         where: { bookingId },
         order: { attemptNo: 'DESC' },
       });
+      hold = await this.holdRepo.findOne({ where: { bookingId } });
+
+      // Nếu khách cố tình đứng tại trang thanh toán chờ hết giờ đủ 3 lần trên cùng đơn -> REJECTED + Khóa 30 phút!
+      if (
+        this.abuseGuardService &&
+        booking.status === BookingStatus.PAYMENT_EXPIRED &&
+        (latestPayment?.attemptNo || 0) >= MAX_ABANDONED_HOLD_STRIKES
+      ) {
+        const strike = await this.abuseGuardService.evaluatePostAbandonmentStrike(
+          userId,
+          bookingId,
+          'THIRD_EXPIRED_ATTEMPT_ON_BOOKING',
+        );
+        if (strike.penalized && strike.suspendedUntil) {
+          throw this.abuseGuardService.buildSuspendedException(strike.suspendedUntil);
+        }
+      }
+    }
+
+    // Nếu đơn ở PAYMENT_EXPIRED hoặc PAYMENT_FAILED quá 2 tiếng không chịu thanh toán lại -> Tự động chuyển CANCELLED & xét vi phạm 3 lần
+    if (
+      (booking.status === BookingStatus.PAYMENT_EXPIRED ||
+        booking.status === BookingStatus.PAYMENT_FAILED) &&
+      booking.createdAt &&
+      now.getTime() - new Date(booking.createdAt).getTime() >= UNPAID_ABANDON_CANCEL_MS
+    ) {
+      await this.dataSource.transaction(async (manager) => {
+        const bTx = await manager.getRepository(Booking).findOne({
+          where: { id: bookingId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (
+          bTx &&
+          (bTx.status === BookingStatus.PAYMENT_EXPIRED ||
+            bTx.status === BookingStatus.PAYMENT_FAILED)
+        ) {
+          const oldSt = bTx.status;
+          bTx.status = BookingStatus.CANCELLED;
+          bTx.cancelledAt = now;
+          await manager.getRepository(Booking).save(bTx);
+          await this.inventoryService
+            .releaseHold(bookingId, `${AUTO_CANCEL_UNPAID_2H_TAG} Quá 2 giờ không thanh toán`, manager)
+            .catch(() => null);
+          await manager.getRepository(BookingStatusLog).save(
+            manager.getRepository(BookingStatusLog).create({
+              bookingId: bTx.id,
+              oldStatus: oldSt,
+              newStatus: BookingStatus.CANCELLED,
+              changedBy: null,
+              actorType: 'SYSTEM',
+              note: `${AUTO_CANCEL_UNPAID_2H_TAG} Tự động hủy đơn do quá 2 giờ khách hàng không hoàn tất thanh toán`,
+            }),
+          );
+        }
+      });
+
+      if (this.abuseGuardService) {
+        const strike = await this.abuseGuardService.evaluatePostAbandonmentStrike(
+          userId,
+          bookingId,
+          'TWO_HOUR_UNPAID_AUTO_CANCELLED',
+        );
+        if (strike.penalized && strike.suspendedUntil) {
+          throw this.abuseGuardService.buildSuspendedException(strike.suspendedUntil);
+        }
+      }
+
+      booking = (await this.bookingRepo.findOne({ where: { id: bookingId } })) || booking;
       hold = await this.holdRepo.findOne({ where: { bookingId } });
     }
 

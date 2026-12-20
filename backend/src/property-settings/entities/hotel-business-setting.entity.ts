@@ -38,6 +38,9 @@ export class HotelBusinessSetting {
   @Column({ name: 'free_late_checkout_minutes', type: 'smallint', unsigned: true, default: 30 })
   freeLateCheckoutMinutes!: number;
 
+  @Column({ name: 'min_included_services', type: 'tinyint', unsigned: true, default: 3 })
+  minIncludedServices?: number;
+
   @Column({ name: 'version', type: 'int', unsigned: true, default: 1 })
   version!: number;
 

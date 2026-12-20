@@ -10,9 +10,11 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
 
 import { RoomServiceTier, RoomStatus } from '../entities/room.entity';
+import { RoomServiceTierAssignmentDto } from './create-room.dto';
 
 const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
 
@@ -22,6 +24,7 @@ export class UpdateRoomDto {
     message: 'Phân hạng dịch vụ phòng (serviceTier) phải là ECONOMY, STANDARD hoặc VIP',
   })
   serviceTier?: RoomServiceTier;
+
   @IsOptional()
   @Type(() => Number)
   @IsInt({ message: 'Khách sạn (hotelId) phải là số nguyên dương' })
@@ -138,6 +141,25 @@ export class UpdateRoomDto {
       'Trạng thái phòng không hợp lệ (chỉ chấp nhận: AVAILABLE, UNAVAILABLE, MAINTENANCE)',
   })
   status?: RoomStatus;
+
+  /**
+   * Cấu hình quyền lợi dịch vụ theo hạng phòng.
+   * Bỏ qua trường này nghĩa là giữ nguyên cấu hình dịch vụ hiện tại của hạng phòng.
+   */
+  @IsOptional()
+  @IsArray({ message: 'Cấu hình dịch vụ theo hạng (serviceAssignments) phải là mảng' })
+  @ValidateNested({ each: true })
+  @Type(() => RoomServiceTierAssignmentDto)
+  serviceAssignments?: RoomServiceTierAssignmentDto[];
+
+  /**
+   * Chỉ cập nhật danh sách dịch vụ bán thêm (gửi [] nghĩa là bỏ quyền mua thêm, vẫn giữ dịch vụ chung và số suất đã gồm).
+   */
+  @IsOptional()
+  @IsArray({ message: 'Danh sách dịch vụ bán thêm (addonServiceIds) phải là mảng' })
+  @Type(() => Number)
+  @IsInt({ each: true, message: 'ID dịch vụ bán thêm phải là số nguyên' })
+  addonServiceIds?: number[];
 
   @IsOptional()
   @IsArray({ message: 'Danh sách dịch vụ (serviceIds) phải là một mảng' })

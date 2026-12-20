@@ -79,6 +79,15 @@ export class HousekeepingTask {
   @Column({ name: 'inspected_at', type: 'datetime', nullable: true })
   inspectedAt!: Date | null;
 
+  @Column({ name: 'expected_duration_minutes', type: 'smallint', unsigned: true, default: 50 })
+  expectedDurationMinutes?: number;
+
+  @Column({ name: 'overdue_alert_threshold_minutes', type: 'smallint', unsigned: true, default: 70 })
+  overdueAlertThresholdMinutes?: number;
+
+  @Column({ name: 'overdue_alert_sent_at', type: 'datetime', nullable: true })
+  overdueAlertSentAt?: Date | null;
+
   @Column({ name: 'checklist_json', type: 'json', nullable: true })
   checklistJson!: Record<string, any> | null;
 

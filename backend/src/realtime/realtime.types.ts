@@ -20,6 +20,9 @@ export const REALTIME_EVENTS = {
 
   // General system notification
   SYSTEM_NOTIFICATION: 'system.notification',
+
+  // Security / Session enforcement events
+  ACCOUNT_SUSPENDED: 'auth.account_suspended',
 } as const;
 
 export type RealtimeEventName =

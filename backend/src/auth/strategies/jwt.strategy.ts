@@ -6,6 +6,10 @@ import { ExtractJwt, Strategy } from 'passport-jwt';
 import { DataSource, Repository } from 'typeorm';
 
 import { User } from '../../users/entities/user.entity';
+import {
+  ACCOUNT_SUSPENDED_UNPAID_SPAM_CODE,
+  ACCOUNT_SUSPENDED_UNPAID_SPAM_MESSAGE,
+} from '../../payments/services/booking-abuse-guard.service';
 
 export interface JwtPayload {
   sub: string; // user.id
@@ -54,6 +58,41 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     const runner = this.dataSource || this.usersRepository.manager;
     if (typeof runner?.query === 'function') {
+      if (user.role === 'CUSTOMER') {
+        try {
+          const now = new Date();
+          const suspRows = await runner.query(
+            `SELECT suspended_until AS suspendedUntil
+             FROM customer_booking_suspensions
+             WHERE user_id = ?
+               AND revoked_at IS NULL
+               AND suspended_until > ?
+             ORDER BY suspended_until DESC
+             LIMIT 1`,
+            [user.id, now],
+          );
+          if (Array.isArray(suspRows) && suspRows.length > 0 && suspRows[0]?.suspendedUntil) {
+            const until = new Date(suspRows[0].suspendedUntil);
+            if (until.getTime() > now.getTime()) {
+              const remainingMinutes = Math.max(1, Math.ceil((until.getTime() - now.getTime()) / 60_000));
+              throw new UnauthorizedException({
+                statusCode: 401,
+                code: ACCOUNT_SUSPENDED_UNPAID_SPAM_CODE,
+                forceLogout: true,
+                locked: true,
+                accountSuspended: true,
+                suspendedUntil: until.toISOString(),
+                lockedUntil: until.getTime(),
+                remainingMinutes,
+                message: ACCOUNT_SUSPENDED_UNPAID_SPAM_MESSAGE,
+              });
+            }
+          }
+        } catch (err) {
+          if (err instanceof UnauthorizedException) throw err;
+        }
+      }
+
       if (payload.sessionId) {
         const sessionRows = await runner.query(
           `SELECT status FROM refresh_tokens WHERE session_id = ? LIMIT 10`,

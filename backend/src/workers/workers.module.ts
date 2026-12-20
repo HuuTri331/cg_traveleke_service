@@ -9,6 +9,7 @@ import { InventoryModule } from '../inventory/inventory.module';
 import { GuestWorkModule } from '../guest-work/guest-work.module';
 import { BookingAssignmentModule } from '../booking-assignment/booking-assignment.module';
 import { PromotionsModule } from '../promotions/promotions.module';
+import { HousekeepingModule } from '../housekeeping/housekeeping.module';
 
 @Module({
   imports: [
@@ -21,6 +22,7 @@ import { PromotionsModule } from '../promotions/promotions.module';
     BookingAssignmentModule,
     GuestWorkModule,
     PromotionsModule,
+    HousekeepingModule,
   ],
   providers: [WorkersService],
   exports: [WorkersService],

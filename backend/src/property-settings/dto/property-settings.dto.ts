@@ -53,6 +53,12 @@ export class UpdateHotelBusinessSettingRequestDto {
 
   @IsOptional()
   @IsInt()
+  @Min(2, { message: 'Mức dịch vụ đã bao gồm tối thiểu (minIncludedServices) chỉ cho phép chọn 2 hoặc 3' })
+  @Max(3, { message: 'Mức dịch vụ đã bao gồm tối thiểu (minIncludedServices) chỉ cho phép chọn 2 hoặc 3' })
+  minIncludedServices?: number;
+
+  @IsOptional()
+  @IsInt()
   @Min(1)
   expectedVersion?: number;
 

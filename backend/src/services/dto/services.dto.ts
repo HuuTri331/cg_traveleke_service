@@ -95,6 +95,10 @@ export class CreateRoomServiceDto {
   @IsBoolean()
   isComplimentary?: boolean;
 
+  @IsOptional()
+  @IsBoolean()
+  isGlobalComplimentary?: boolean;
+
   // Phân loại dịch vụ theo nghiệp vụ
   @IsOptional()
   @IsEnum(ServiceType)
@@ -161,6 +165,10 @@ export class UpdateRoomServiceDto {
   @IsOptional()
   @IsBoolean()
   isComplimentary?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isGlobalComplimentary?: boolean;
 
   @IsOptional()
   @IsEnum(ServiceType)

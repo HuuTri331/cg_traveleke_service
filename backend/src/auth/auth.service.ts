@@ -35,6 +35,10 @@ import { EmailSecurityService } from './email-security.service';
 import { logWithTrace } from '../observability/trace-logger';
 import { runWithDeadlockRetry } from '../common/database/transaction-retry.helper';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
+import {
+  ACCOUNT_SUSPENDED_UNPAID_SPAM_CODE,
+  ACCOUNT_SUSPENDED_UNPAID_SPAM_MESSAGE,
+} from '../payments/services/booking-abuse-guard.service';
 
 export interface AuthTokenPayload {
   access_token: string;
@@ -240,6 +244,21 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
           PRIMARY KEY (id),
           UNIQUE KEY uq_atpq_user_id (user_id),
           INDEX idx_atpq_purge_at (purge_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      await this.dataSource.query(`
+        CREATE TABLE IF NOT EXISTS customer_booking_suspensions (
+          id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+          user_id BIGINT UNSIGNED NOT NULL,
+          violation_type VARCHAR(64) NOT NULL,
+          reason VARCHAR(500) NOT NULL,
+          suspended_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          suspended_until DATETIME NOT NULL,
+          revoked_at DATETIME NULL,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_cbs_user_until (user_id, suspended_until),
+          INDEX idx_cbs_user_suspended_at (user_id, suspended_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
@@ -881,6 +900,45 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Kiểm tra xem tài khoản khách hàng có đang bị tạm ngưng 30 phút do cố tình tạo nhiều đơn không thanh toán hay không
+   */
+  private async assertCustomerNotSpamSuspended(userId: string): Promise<void> {
+    if (!userId || typeof this.dataSource?.query !== 'function') return;
+    try {
+      const now = new Date();
+      const rows = await this.dataSource.query(
+        `SELECT suspended_until AS suspendedUntil
+         FROM customer_booking_suspensions
+         WHERE user_id = ?
+           AND revoked_at IS NULL
+           AND suspended_until > ?
+         ORDER BY suspended_until DESC
+         LIMIT 1`,
+        [userId, now],
+      );
+      if (Array.isArray(rows) && rows.length > 0 && rows[0]?.suspendedUntil) {
+        const until = new Date(rows[0].suspendedUntil);
+        if (until.getTime() > now.getTime()) {
+          const remainingMinutes = Math.max(1, Math.ceil((until.getTime() - now.getTime()) / 60_000));
+          throw new UnauthorizedException({
+            statusCode: 401,
+            code: ACCOUNT_SUSPENDED_UNPAID_SPAM_CODE,
+            forceLogout: true,
+            locked: true,
+            accountSuspended: true,
+            suspendedUntil: until.toISOString(),
+            lockedUntil: until.getTime(),
+            remainingMinutes,
+            message: ACCOUNT_SUSPENDED_UNPAID_SPAM_MESSAGE,
+          });
+        }
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedException) throw err;
+    }
+  }
+
+  /**
    * Xác thực email & password:
    * - Chống dò tài khoản (User Enumeration + Timing Attack).
    * - Chặn nghiêm ngặt mọi tài khoản CUSTOMER chưa click xác thực Gmail (emailVerifiedAt === null hoặc status === 'INACTIVE').
@@ -918,6 +976,10 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       throw new UnauthorizedException(
         'Tài khoản của bạn đã bị khoá bởi Quản trị viên.',
       );
+    }
+
+    if (user.role === 'CUSTOMER') {
+      await this.assertCustomerNotSpamSuspended(user.id);
     }
 
     // Bắt buộc tài khoản CUSTOMER phải click xác thực link trong Gmail mới được đăng nhập!
@@ -1141,6 +1203,19 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       throw new UnauthorizedException(
         'Tài khoản không tồn tại, chưa xác thực hoặc đã bị khóa.',
       );
+    }
+
+    if (user.role === 'CUSTOMER') {
+      try {
+        await this.assertCustomerNotSpamSuspended(user.id);
+      } catch (err) {
+        await this.refreshTokenRepository.update(
+          { familyId: tokenRecord.familyId },
+          { status: RefreshTokenStatus.REVOKED, revokedAt: now },
+        );
+        this.realtimeGateway?.disconnectUserSockets(String(user.id));
+        throw err;
+      }
     }
 
     if (

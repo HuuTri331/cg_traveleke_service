@@ -108,6 +108,20 @@ export class RealtimeGateway
               ) {
                 return next(new Error('Authentication error: user inactive or blocked'));
               }
+              try {
+                const suspRows = await this.dataSource.query(
+                  `SELECT suspended_until AS suspendedUntil
+                   FROM customer_booking_suspensions
+                   WHERE user_id = ? AND revoked_at IS NULL AND suspended_until > NOW()
+                   LIMIT 1`,
+                  [userId],
+                );
+                if (Array.isArray(suspRows) && suspRows.length > 0) {
+                  return next(new Error('Authentication error: account temporarily suspended'));
+                }
+              } catch {
+                // Bỏ qua nếu bảng chưa được khởi tạo trên môi trường test
+              }
             }
             if (payload.sessionId) {
               const sessionRows = await this.dataSource.query(
@@ -236,6 +250,23 @@ export class RealtimeGateway
     if (!this.server) return;
     const room = `user:${userId}`;
     this.server.in(room).disconnectSockets(true);
+  }
+
+  /**
+   * Phát sự kiện thông báo tài khoản bị tạm ngưng 30 phút để Frontend cưỡng bức đăng xuất tức thì
+   */
+  emitAccountSuspended(payload: {
+    userId: string | number;
+    code: string;
+    message: string;
+    suspendedUntil: string;
+    remainingMinutes?: number;
+  }) {
+    if (!this.server || !payload?.userId) return;
+    this.server.to(`user:${payload.userId}`).emit(REALTIME_EVENTS.ACCOUNT_SUSPENDED, payload);
+    this.logger.warn(
+      `⛔ [Realtime] Emitted ${REALTIME_EVENTS.ACCOUNT_SUSPENDED} to user:${payload.userId} (until ${payload.suspendedUntil})`,
+    );
   }
 
   evictUserFromHotelRoom(userId: string | number, hotelId: string | number) {

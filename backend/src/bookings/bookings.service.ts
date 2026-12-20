@@ -77,8 +77,8 @@ import {
  * Key = trạng thái hiện tại, Value = danh sách trạng thái có thể chuyển sang.
  */
 const VALID_STATUS_TRANSITIONS: Record<string, string[]> = {
-  // Đơn chưa thanh toán có thể chuyển sang PENDING (khi IPN), hết hạn, thất bại thanh toán, xem xét hoặc hủy đơn chưa trả tiền
-  PAYMENT_PENDING: ['PENDING', 'PAYMENT_EXPIRED', 'PAYMENT_FAILED', 'PAYMENT_REVIEW', 'CANCELLED'],
+  // Đơn chưa thanh toán có thể chuyển sang PENDING (khi IPN), hết hạn, thất bại thanh toán, xem xét, hủy đơn chưa trả tiền hoặc từ chối do spam
+  PAYMENT_PENDING: ['PENDING', 'PAYMENT_EXPIRED', 'PAYMENT_FAILED', 'PAYMENT_REVIEW', 'CANCELLED', 'REJECTED'],
   // Đơn đã thanh toán (PENDING, CONFIRMED): KHÔNG được hủy trực tiếp bằng updateStatus()
   // Việc hủy và hoàn tiền BẮT BUỘC phải qua quy trình CancellationsService.reviewRequest(APPROVE)
   PENDING: ['CONFIRMED', 'NO_SHOW'],
@@ -87,9 +87,9 @@ const VALID_STATUS_TRANSITIONS: Record<string, string[]> = {
   CHECKED_IN: ['COMPLETED'],
   CLOSED_NO_SHOW: [],
   PAYMENT_REVIEW: [],
-  // PAYMENT_EXPIRED / PAYMENT_FAILED được mở lại qua PaymentAttemptService.retryPayment()
-  PAYMENT_EXPIRED: ['PAYMENT_PENDING', 'CANCELLED'],
-  PAYMENT_FAILED: ['PAYMENT_PENDING', 'CANCELLED'],
+  // PAYMENT_EXPIRED / PAYMENT_FAILED được mở lại qua PaymentAttemptService.retryPayment(), tự hủy sau 2h hoặc từ chối do spam
+  PAYMENT_EXPIRED: ['PAYMENT_PENDING', 'CANCELLED', 'REJECTED'],
+  PAYMENT_FAILED: ['PAYMENT_PENDING', 'CANCELLED', 'REJECTED'],
   REJECTED: [],
   COMPLETED: [],
   CANCELLED: [],
@@ -243,7 +243,7 @@ export class BookingsService {
       qb.andWhere('b.hotel_id = :hotelId', { hotelId: query.hotelId });
     }
 
-    // Search theo booking_code, contact_name, contact_email, contact_phone
+    // Search theo mã hóa đơn, mã vé (VE001 / BK..-VE001), số phòng vật lý (301..), khách hàng
     if (query.search?.trim()) {
       const search = `%${query.search.trim()}%`;
       qb.andWhere(
@@ -253,6 +253,15 @@ export class BookingsService {
           OR b.contact_email LIKE :search
           OR b.contact_phone LIKE :search
           OR u.full_name LIKE :search
+          OR EXISTS (
+            SELECT 1 FROM booking_order_tickets bot
+            WHERE bot.booking_id = b.id
+              AND (
+                bot.ticket_code LIKE :search
+                OR bot.ticket_label LIKE :search
+                OR bot.allocated_room_number LIKE :search
+              )
+          )
         )`,
         { search },
       );
@@ -266,7 +275,8 @@ export class BookingsService {
     // Phân trang an toàn với skip và limit đã được chuẩn hóa
     qb.offset(skip).limit(limit);
 
-    const data = await qb.getRawMany();
+    const rawData = await qb.getRawMany();
+    const data = await this.enrichBookingsWithInvoiceLinesAndTickets(rawData, false);
 
     return {
       data,
@@ -277,6 +287,155 @@ export class BookingsService {
         dataLength: data.length,
       }),
     };
+  }
+
+  /**
+   * Gắn danh sách hạng phòng (bookingLines) và danh sách mã vé (VE001..VE00N) vào danh sách hóa đơn mà không nhân bản dòng hóa đơn.
+   */
+  private async enrichBookingsWithInvoiceLinesAndTickets<T extends Record<string, any>>(
+    rows: T[],
+    redactCustomerRoomBeforeCheckIn: boolean,
+  ): Promise<T[]> {
+    if (!Array.isArray(rows) || rows.length === 0 || typeof this.dataSource?.query !== 'function') {
+      return rows;
+    }
+    const bookingIds = Array.from(
+      new Set(rows.map((r) => String(r.id || '')).filter(Boolean)),
+    );
+    if (bookingIds.length === 0) return rows;
+
+    const ph = bookingIds.map(() => '?').join(',');
+    const linesByBooking = new Map<string, Array<Record<string, any>>>();
+    const ticketsByBooking = new Map<string, Array<Record<string, any>>>();
+
+    try {
+      const lineRows = await this.dataSource.query(
+        `SELECT
+           br.id,
+           br.booking_id AS bookingId,
+           br.room_id AS roomId,
+           br.quantity,
+           br.price_per_night AS pricePerNight,
+           br.nights,
+           br.subtotal,
+           r.name AS roomName,
+           r.cover_image_url AS roomImage
+         FROM booking_rooms br
+         LEFT JOIN rooms r ON r.id = br.room_id
+         WHERE br.booking_id IN (${ph})
+         ORDER BY br.id ASC`,
+        bookingIds,
+      );
+      if (Array.isArray(lineRows)) {
+        for (const lr of lineRows) {
+          const bKey = String(lr.bookingId);
+          if (!linesByBooking.has(bKey)) linesByBooking.set(bKey, []);
+          linesByBooking.get(bKey)!.push(lr);
+        }
+      }
+    } catch {}
+
+    try {
+      const ticketRows = await this.dataSource.query(
+        `SELECT
+           t.id,
+           t.booking_id AS bookingId,
+           t.ticket_index AS ticketIndex,
+           t.ticket_label AS ticketLabel,
+           t.ticket_code AS ticketCode,
+           t.room_type_id AS roomTypeId,
+           t.room_type_name AS roomTypeName,
+           t.allocated_unit_id AS allocatedUnitId,
+           t.allocated_room_number AS allocatedRoomNumber,
+           t.adults_count AS adultsCount,
+           t.children_count AS childrenCount,
+           t.guest_name AS guestName,
+           t.allocated_payable_amount AS allocatedPayableAmount,
+           t.ticket_status AS ticketStatus,
+           t.arrived_waiting_at AS arrivedWaitingAt,
+           t.checked_in_at AS checkedInAt,
+           t.checked_out_at AS checkedOutAt,
+           ru.housekeeping_state AS unitHousekeepingState,
+           ru.cleaning_expected_ready_at AS unitCleaningExpectedReadyAt
+         FROM booking_order_tickets t
+         LEFT JOIN room_units ru ON ru.id = t.allocated_unit_id
+         WHERE t.booking_id IN (${ph})
+         ORDER BY t.ticket_index ASC`,
+        bookingIds,
+      );
+      if (Array.isArray(ticketRows)) {
+        for (const tr of ticketRows) {
+          const bKey = String(tr.bookingId);
+          if (!ticketsByBooking.has(bKey)) ticketsByBooking.set(bKey, []);
+          const revealRoom =
+            !redactCustomerRoomBeforeCheckIn ||
+            tr.ticketStatus === 'CHECKED_IN' ||
+            tr.ticketStatus === 'CHECKED_OUT' ||
+            tr.ticketStatus === 'ARRIVED_WAITING_CLEANING';
+          ticketsByBooking.get(bKey)!.push({
+            ...tr,
+            allocatedUnitId: revealRoom ? tr.allocatedUnitId : null,
+            allocatedRoomNumber: revealRoom ? tr.allocatedRoomNumber : null,
+            allocatedPayableAmount: Number(tr.allocatedPayableAmount || 0),
+          });
+        }
+      }
+    } catch {}
+
+    return rows.map((row) => {
+      const bKey = String(row.id);
+      const lines = linesByBooking.get(bKey) || [];
+      const tickets = ticketsByBooking.get(bKey) || [];
+
+      const roomSummaryLabel =
+        lines.length > 1
+          ? lines
+              .map((l) => `${l.roomName || `Phòng #${l.roomId}`} (x${l.quantity})`)
+              .join(', ')
+          : lines.length === 1
+            ? Number(lines[0].quantity || 1) > 1
+              ? `${lines[0].roomName || row.roomName || ''} (x${lines[0].quantity})`
+              : lines[0].roomName || row.roomName || ''
+            : row.roomName || '';
+
+      let checkedInCount = 0;
+      let waitingCleaningCount = 0;
+      let pendingCheckInCount = 0;
+      let checkedOutCount = 0;
+      let cancelledCount = 0;
+      for (const tk of tickets) {
+        if (tk.ticketStatus === 'CHECKED_IN') checkedInCount += 1;
+        else if (tk.ticketStatus === 'ARRIVED_WAITING_CLEANING') waitingCleaningCount += 1;
+        else if (tk.ticketStatus === 'CHECKED_OUT') checkedOutCount += 1;
+        else if (tk.ticketStatus === 'CANCELLED') cancelledCount += 1;
+        else pendingCheckInCount += 1;
+      }
+
+      const ticketSummary =
+        tickets.length > 0
+          ? {
+              totalTickets: tickets.length,
+              totalActiveTickets: tickets.length - cancelledCount,
+              checkedInCount,
+              waitingCleaningCount,
+              pendingCheckInCount,
+              checkedOutCount,
+              cancelledCount,
+            }
+          : null;
+
+      return {
+        ...row,
+        roomName:
+          lines.length > 1
+            ? lines.map((l) => `${l.roomName || `Phòng #${l.roomId}`} (x${l.quantity})`).join(', ')
+            : row.roomName || lines[0]?.roomName || undefined,
+        roomSummaryLabel,
+        bookingLines: lines,
+        orderTickets: tickets,
+        ticketSummary,
+      };
+    });
   }
 
   // ============================================================
@@ -360,7 +519,24 @@ export class BookingsService {
       throw new NotFoundException('Không tìm thấy booking.');
     }
 
-    const bookingData = bookings[0];
+    const bookingData = { ...bookings[0] };
+    if (bookings.length > 1) {
+      bookingData.roomName = bookings
+        .map((r: any) => `${r.roomName || `Phòng #${r.roomId}`} (x${r.quantity || 1})`)
+        .join(', ');
+      bookingData.quantity = bookings.reduce(
+        (sum: number, r: any) => sum + Number(r.quantity || 1),
+        0,
+      );
+      bookingData.subtotal = bookings
+        .reduce((sum: number, r: any) => sum + Number(r.subtotal || 0), 0)
+        .toFixed(2);
+    }
+    const [enrichedSingle] = await this.enrichBookingsWithInvoiceLinesAndTickets(
+      [bookingData],
+      user?.role === 'CUSTOMER',
+    );
+    Object.assign(bookingData, enrichedSingle);
 
     // Resource authorization check
     if (user && this.bookingAccessService) {
@@ -436,8 +612,17 @@ export class BookingsService {
            bss.category_name AS categoryName,
            bss.unit,
            bss.base_price AS basePrice,
+           bss.unit_price AS unitPrice,
+           bss.quantity AS quantity,
+           bss.discount_amount AS discountAmount,
+           bss.total_amount AS totalAmount,
            bss.is_complimentary AS isComplimentary,
+           bss.offer_mode AS offerMode,
+           bss.benefit_source AS benefitSource,
+           bss.quota_cycle AS quotaCycle,
            bss.quota_included AS quotaIncluded,
+           bss.quota_used AS quotaUsed,
+           bss.quota_per_night AS quotaPerNight,
            bss.status,
            bss.note,
            bss.created_at AS createdAt
@@ -446,7 +631,29 @@ export class BookingsService {
          ORDER BY bss.id ASC`,
         [id],
       )
-      .catch(() => []);
+      .catch(async () =>
+        this.dataSource
+          .query(
+            `SELECT
+               bss.id,
+               bss.service_id AS serviceId,
+               bss.service_name AS serviceName,
+               bss.service_type AS serviceType,
+               bss.category_name AS categoryName,
+               bss.unit,
+               bss.base_price AS basePrice,
+               bss.is_complimentary AS isComplimentary,
+               bss.quota_included AS quotaIncluded,
+               bss.status,
+               bss.note,
+               bss.created_at AS createdAt
+             FROM booking_service_snapshots bss
+             WHERE bss.booking_id = ?
+             ORDER BY bss.id ASC`,
+            [id],
+          )
+          .catch(() => []),
+      );
 
     const serviceRequests = await this.dataSource
       .query(
@@ -569,16 +776,19 @@ export class BookingsService {
         // HOÀN TRẢ TỒN KHO PHÒNG (COMMITTED -> RELEASED) (Section 5)
         // Không dùng rooms.available_rooms global
         // ==========================================
-        if (newStatus === 'CANCELLED') {
-          if (currentStatus === 'PAYMENT_PENDING') {
+        if (newStatus === 'CANCELLED' || newStatus === 'REJECTED') {
+          if (['PAYMENT_PENDING', 'PAYMENT_EXPIRED', 'PAYMENT_FAILED'].includes(currentStatus)) {
             if (this.inventoryService) {
               await this.inventoryService.releaseHold(
                 booking.id,
-                dto.note || 'Khách hủy đơn chưa thanh toán',
+                dto.note ||
+                  (newStatus === 'REJECTED'
+                    ? 'Từ chối đơn chưa thanh toán'
+                    : 'Hủy đơn chưa thanh toán'),
                 manager,
               );
             }
-          } else {
+          } else if (newStatus === 'CANCELLED') {
             throw new BadRequestException(
               `Đơn đặt phòng ở trạng thái "${currentStatus}" không thể hủy trực tiếp qua cập nhật trạng thái. Vui lòng sử dụng quy trình yêu cầu hủy đơn (Cancellation Workflow) để xét duyệt và hoàn tiền.`,
             );
@@ -997,9 +1207,29 @@ export class BookingsService {
       params,
     );
 
+    // Gom các dòng JOIN từ booking_rooms theo đúng 1 Hóa đơn (b.id) để hóa đơn nhiều loại phòng không bị tách làm 2 thẻ trùng nhau
+    const uniqueInvoiceRows: any[] = [];
+    const seenBookingMap = new Map<string, any>();
+    for (const r of bookings || []) {
+      const bKey = String(r.id);
+      const existing = seenBookingMap.get(bKey);
+      if (!existing) {
+        const clone = { ...r, _joinedRoomParts: r.roomName ? [`${r.roomName} (x${r.quantity || 1})`] : [] };
+        seenBookingMap.set(bKey, clone);
+        uniqueInvoiceRows.push(clone);
+      } else {
+        existing.quantity = Number(existing.quantity || 0) + Number(r.quantity || 0);
+        existing.subtotal = (Number(existing.subtotal || 0) + Number(r.subtotal || 0)).toFixed(2);
+        if (r.roomName) {
+          existing._joinedRoomParts.push(`${r.roomName} (x${r.quantity || 1})`);
+          existing.roomName = existing._joinedRoomParts.join(', ');
+        }
+      }
+    }
+
     // Chuẩn hóa các đơn PAYMENT_PENDING đã thất bại hoặc quá thời hạn 20 phút ngay khi khách mở Lịch sử đơn hàng
     const nowTs = Date.now();
-    for (const row of bookings || []) {
+    for (const row of uniqueInvoiceRows) {
       if (row.status === BookingStatus.PAYMENT_PENDING && row.paymentStatus === 'FAILED') {
         row.status = BookingStatus.PAYMENT_FAILED;
         continue;
@@ -1028,7 +1258,9 @@ export class BookingsService {
     }
 
     // P2-02: Bổ sung responsibleContact hiển thị lễ tân hiện hành đang phụ trách (ưu tiên B nếu có grant ACTIVE), không lộ email/lý do nghỉ nội bộ
-    const enrichedBookings = (bookings || []).map((row: any) => {
+    const withTickets = await this.enrichBookingsWithInvoiceLinesAndTickets(uniqueInvoiceRows, true);
+    const enrichedBookings = (withTickets || []).map((row: any) => {
+      delete row._joinedRoomParts;
       const isCoveredByDelegate = Boolean(row.activeDelegateId && row.activeDelegateName);
       const hasPrimaryOwner = Boolean(row.handledBy && row.handledByName);
       const responsibleContact = isCoveredByDelegate

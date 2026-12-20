@@ -7,9 +7,9 @@ import { RoomImage } from './entities/room-image.entity';
 import { Room } from './entities/room.entity';
 import { RoomsController } from './rooms.controller';
 import { RoomsService } from './rooms.service';
-
 import { RoomServiceAssignment } from './entities/room-service-assignment.entity';
 import { RoomService } from '../services/entities/room-service.entity';
+import { RoomServiceTierSchemaService } from './room-service-tier-schema.service';
 
 @Module({
   imports: [
@@ -22,7 +22,7 @@ import { RoomService } from '../services/entities/room-service.entity';
     HotelsModule,
   ],
   controllers: [RoomsController, HomePageRoomController],
-  providers: [RoomsService],
+  providers: [RoomsService, RoomServiceTierSchemaService],
   exports: [RoomsService],
 })
 export class RoomsModule {}

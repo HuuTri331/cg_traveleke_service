@@ -47,6 +47,16 @@ import { RoomAllocationService } from '../room-units/room-allocation.service';
 import { FolioService } from '../folio/folio.service';
 import { OutboxService } from '../outbox/outbox.service';
 import { BOOKING_DOMAIN_EVENTS } from '../common/events/booking-domain-event-registry';
+import {
+  BookingOrderTicket,
+  OrderTicketStatus,
+} from '../bookings/entities/booking-order-ticket.entity';
+import {
+  evaluatePhysicalUnitCheckInReadiness,
+  PostCheckoutCleaningService,
+} from '../housekeeping/post-checkout-cleaning.service';
+import { RoomUnit } from '../room-units/entities/room-unit.entity';
+import { HousekeepingTask, HousekeepingTaskStatus } from '../housekeeping/entities/housekeeping-task.entity';
 
 @Injectable()
 export class BookingPresenceService {
@@ -84,6 +94,9 @@ export class BookingPresenceService {
 
     @Optional()
     private readonly outboxService?: OutboxService,
+
+    @Optional()
+    private readonly postCheckoutCleaningService?: PostCheckoutCleaningService,
   ) {}
 
   /**
@@ -232,6 +245,49 @@ export class BookingPresenceService {
           }
         }
 
+        // Bắt buộc kiểm tra khoảng đệm dọn phòng 50 phút nếu đơn đã được gán buồng vật lý thực tế (ngăn giao phòng đang dọn dẹp)
+        if (this.roomAllocationService && typeof manager.getRepository === 'function') {
+          try {
+            const allocations = await this.roomAllocationService.getBookingAllocations(
+              booking.id,
+              manager,
+            );
+            if (allocations.length > 0) {
+              const unitRepo = manager.getRepository(RoomUnit);
+              const hkRepo = manager.getRepository(HousekeepingTask);
+              if (unitRepo && typeof unitRepo.find === 'function') {
+                const uIds = allocations.map((a) => String(a.roomUnitId)).filter(Boolean);
+                const units = uIds.length > 0 ? await unitRepo.find({ where: uIds.map((id) => ({ id })) }) : [];
+                const activeTasks =
+                  hkRepo && typeof hkRepo.find === 'function' && uIds.length > 0
+                    ? await hkRepo
+                        .find({
+                          where: uIds.map((unitId) => ({
+                            unitId,
+                            status: HousekeepingTaskStatus.IN_PROGRESS,
+                          })),
+                        })
+                        .catch(() => [])
+                    : [];
+                const taskByUnit = new Map(activeTasks.map((t) => [String(t.unitId), t]));
+                const cleaningUnits = units
+                  .map((u) => evaluatePhysicalUnitCheckInReadiness(u, taskByUnit.get(String(u.id)), now))
+                  .filter((rd) => !rd.isReadyForHandover);
+
+                if (cleaningUnits.length > 0) {
+                  throw new ConflictException(
+                    `ROOM_CLEANING_50M_BUFFER: ${cleaningUnits
+                      .map((c) => c.reason || `Phòng #${c.roomNumber} đang dọn vệ sinh`)
+                      .join(' · ')} Với hóa đơn có nhiều phòng, vui lòng dùng chức năng "Check-in hàng loạt" để nhận trước các phòng đã sạch và giữ phòng đang dọn ở trạng thái khách chờ.`,
+                  );
+                }
+              }
+            }
+          } catch (err) {
+            if (err instanceof ConflictException) throw err;
+          }
+        }
+
         const actingPrefix = '';
 
         const fromStatus = booking.status;
@@ -259,6 +315,29 @@ export class BookingPresenceService {
         }
 
         const savedBooking = await bookingRepo.save(booking);
+
+        // Đồng bộ trạng thái các mã vé con VE001..VE00N sang CHECKED_IN khi toàn bộ buồng của đơn đã sẵn sàng
+        if (typeof manager.getRepository === 'function') {
+          try {
+            const ticketRepo = manager.getRepository(BookingOrderTicket);
+            if (ticketRepo && typeof ticketRepo.find === 'function' && typeof ticketRepo.save === 'function') {
+              const orderTickets = await ticketRepo.find({ where: { bookingId: String(booking.id) } });
+              for (const tk of orderTickets) {
+                if (
+                  tk.ticketStatus !== OrderTicketStatus.CANCELLED &&
+                  tk.ticketStatus !== OrderTicketStatus.CHECKED_OUT &&
+                  tk.ticketStatus !== OrderTicketStatus.CHECKED_IN
+                ) {
+                  tk.ticketStatus = OrderTicketStatus.CHECKED_IN;
+                  tk.checkedInAt = now;
+                  tk.checkedInBy = actorUserId;
+                  tk.version = Number(tk.version || 1) + 1;
+                  await ticketRepo.save(tk);
+                }
+              }
+            }
+          } catch {}
+        }
 
         // Đồng bộ lại số lượng phòng trống thực tế (available_rooms) của loại phòng tại khách sạn khi khách đã nhận phòng
         const syncedRoomIds = await this.syncPhysicalRoomAvailability(manager, booking.id);
@@ -534,10 +613,15 @@ export class BookingPresenceService {
               const availQuota = Math.max(0, Math.round(Number(acc.availableQuota || 0)));
 
               // Nếu còn khoản giảm giá phòng phải hoàn khách (ROOM_PRICE_ADJUSTMENT) đang mở (APPROVED) chưa chọn phương án hoàn -> chặn check-out
+              // (Riêng khoản IN_STAY_BALANCE_COMPENSATION đã được cộng trực tiếp vào số dư khả dụng của khách hàng customerAcceptedCredit=true thì bảo lưu nguyên số dư cho khách)
               if (
                 acc.benefitKind === BenefitKind.ROOM_PRICE_ADJUSTMENT &&
                 acc.status === BenefitAccountStatus.APPROVED &&
-                availAmt > 0
+                availAmt > 0 &&
+                !(
+                  acc.sourceType === 'IN_STAY_BALANCE_COMPENSATION' &&
+                  Boolean(acc.customerAcceptedCredit)
+                )
               ) {
                 throw new ConflictException(
                   `Chưa thể hoàn tất trả phòng: Đơn còn khoản giảm giá phòng phải hoàn ${availAmt.toLocaleString('vi-VN')}đ (trạng thái: APPROVED) chưa lập lệnh hoàn hoặc cấn trừ trong Sổ quyền lợi (Folio).`,
@@ -560,8 +644,13 @@ export class BookingPresenceService {
                 });
               }
 
-              // Đóng các tài khoản SERVICE_BENEFIT_CREDIT / INCLUDED_QUOTA hết hạn tại thời điểm trả phòng
-              if (acc.status === BenefitAccountStatus.APPROVED && acc.benefitKind !== BenefitKind.ROOM_PRICE_ADJUSTMENT) {
+              // Đóng các tài khoản SERVICE_BENEFIT_CREDIT / INCLUDED_QUOTA tạm thời hết hạn tại thời điểm trả phòng
+              // (Bảo lưu không hủy các khoản IN_STAY_BALANCE_COMPENSATION không thời hạn đã cộng vào số dư khách hàng)
+              if (
+                acc.status === BenefitAccountStatus.APPROVED &&
+                acc.benefitKind !== BenefitKind.ROOM_PRICE_ADJUSTMENT &&
+                !(acc.sourceType === 'IN_STAY_BALANCE_COMPENSATION' && !acc.expiresAt)
+              ) {
                 acc.availableAmount = 0;
                 acc.availableQuota = 0;
                 acc.status = BenefitAccountStatus.EXPIRED;
@@ -625,14 +714,56 @@ export class BookingPresenceService {
         await this.releaseRemainingHoldOnCheckout(manager, savedBooking, now);
         const syncedRoomIds = await this.syncPhysicalRoomAvailability(manager, booking.id);
 
-        // IMP-01 & IMP-02: Giải phóng stay-slots của phòng vật lý, chuyển sang DIRTY và phát sự kiện room.checkout.confirmed.v1
+        // IMP-01 & IMP-02: Giải phóng stay-slots của phòng vật lý, kích hoạt hàm riêng đệm dọn dẹp 50 phút (CLEANING) và phát sự kiện room.checkout.confirmed.v1
+        const vacatedUnitIdSet = new Set<string>();
         if (this.roomAllocationService) {
           const checkedOutUnitIds = await this.roomAllocationService.completeCheckoutAndMarkDirty(
             booking.id,
             manager,
           );
-          if (this.outboxService && checkedOutUnitIds.length > 0) {
-            for (const unitId of checkedOutUnitIds) {
+          for (const uid of checkedOutUnitIds) {
+            if (uid) vacatedUnitIdSet.add(String(uid));
+          }
+        }
+
+        // Đồng bộ các mã vé VE001..VE00N của hóa đơn sang CHECKED_OUT và thu thập đầy đủ phòng vật lý cần dọn 50 phút
+        if (typeof manager.getRepository === 'function') {
+          try {
+            const ticketRepo = manager.getRepository(BookingOrderTicket);
+            if (ticketRepo && typeof ticketRepo.find === 'function' && typeof ticketRepo.save === 'function') {
+              const orderTickets = await ticketRepo.find({ where: { bookingId: String(booking.id) } });
+              for (const tk of orderTickets) {
+                if (tk.allocatedUnitId) {
+                  vacatedUnitIdSet.add(String(tk.allocatedUnitId));
+                }
+                if (tk.ticketStatus !== OrderTicketStatus.CANCELLED && tk.ticketStatus !== OrderTicketStatus.CHECKED_OUT) {
+                  tk.ticketStatus = OrderTicketStatus.CHECKED_OUT;
+                  tk.checkedOutAt = now;
+                  tk.checkedOutBy = actorUserId;
+                  tk.version = Number(tk.version || 1) + 1;
+                  await ticketRepo.save(tk);
+                }
+              }
+            }
+          } catch {}
+        }
+
+        const vacatedUnitIds = [...vacatedUnitIdSet];
+        if (vacatedUnitIds.length > 0) {
+          if (this.postCheckoutCleaningService) {
+            await this.postCheckoutCleaningService.executePostCheckoutCleaningBuffer(
+              {
+                hotelId: booking.hotelId,
+                bookingId: booking.id,
+                unitIds: vacatedUnitIds,
+                checkedOutAt: now,
+                actorId: actorUserId,
+              },
+              manager,
+            );
+          }
+          if (this.outboxService) {
+            for (const unitId of vacatedUnitIds) {
               await this.outboxService.addEvent(
                 manager,
                 BOOKING_DOMAIN_EVENTS.ROOM_CHECKOUT_CONFIRMED_V1,

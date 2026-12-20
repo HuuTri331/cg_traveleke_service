@@ -33,7 +33,7 @@ export function computeServiceReceivableProjection(
   sr: Pick<
     ServiceRequest,
     'id' | 'serviceId' | 'serviceName' | 'status' | 'quantity' | 'unitPrice' | 'totalPrice'
-  > & { cashPaid?: number },
+  > & { originalPriceSnapshot?: number | null; cashPaid?: number },
   ledgerEntries: Array<
     Pick<BookingBenefitLedger, 'serviceRequestId' | 'entryType' | 'amountDelta' | 'quotaDelta'>
   >,
@@ -64,8 +64,14 @@ export function computeServiceReceivableProjection(
   }, 0);
 
   const qty = Math.max(1, Math.round(Number(sr.quantity || 1)));
-  const grossTotal = Math.max(0, Math.round(Number(sr.unitPrice || 0) * qty));
   const netTotal = Math.max(0, Math.round(Number(sr.totalPrice || 0)));
+  const hasExplicitGrossSnapshot =
+    sr.originalPriceSnapshot !== null &&
+    sr.originalPriceSnapshot !== undefined &&
+    Number.isFinite(Number(sr.originalPriceSnapshot));
+  const grossTotal = hasExplicitGrossSnapshot
+    ? Math.max(netTotal, Math.round(Number(sr.originalPriceSnapshot)))
+    : Math.max(0, Math.round(Number(sr.unitPrice || 0) * qty));
   const directDiscountAmount = Math.max(0, grossTotal - netTotal);
   const unitNet = qty > 0 ? Math.round(netTotal / qty) : netTotal;
 

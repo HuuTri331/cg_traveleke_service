@@ -644,7 +644,8 @@ CREATE TABLE IF NOT EXISTS `room_services` (
     `unit` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'lần' COMMENT 'lần, giờ, ngày, món, bộ, suất, người, phòng',
     `base_price` decimal(12,2) NOT NULL DEFAULT '0.00',
     `is_complimentary` tinyint(1) NOT NULL DEFAULT '0' COMMENT '1 = Miễn phí đi kèm phòng, 0 = Có thu phí',
-    `service_type` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ADD_ON' COMMENT 'INCLUDED, ADD_ON, UPGRADE, HOURLY',
+    `is_global_complimentary` tinyint(1) NOT NULL DEFAULT '0' COMMENT '1 = Miễn phí chung tự động áp dụng & khóa trên mọi hạng phòng của khách sạn',
+    `service_type` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ADD_ON' COMMENT 'INCLUDED, ADD_ON, QUOTA, UPGRADE, HOURLY',
     `quota_per_booking` smallint unsigned DEFAULT NULL COMMENT 'Số lượt miễn phí/giới hạn mỗi booking',
     `quota_per_night` smallint unsigned DEFAULT NULL COMMENT 'Số lượt miễn phí mỗi đêm',
     `max_quantity` smallint unsigned DEFAULT NULL,
@@ -674,8 +675,15 @@ CREATE TABLE IF NOT EXISTS `room_service_assignments` (
     `room_id` bigint unsigned NOT NULL,
     `service_id` bigint unsigned NOT NULL,
     `is_complimentary` tinyint(1) NOT NULL DEFAULT '0',
+    `offer_mode` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'PAID_ADDON' COMMENT 'GLOBAL_INCLUDED, INCLUDED_ALL, INCLUDED_QUOTA, PAID_ADDON',
+    `included_quantity` smallint unsigned DEFAULT NULL COMMENT 'Số suất miễn phí đã bao gồm theo hạng phòng',
+    `quota_cycle` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'PER_NIGHT, PER_STAY, UNLIMITED',
+    `allow_extra_purchase` tinyint(1) NOT NULL DEFAULT '0' COMMENT '1 = Cho phép mua thêm phần vượt định mức',
     `custom_price` decimal(12,2) DEFAULT NULL COMMENT 'Giá riêng cho phòng này nếu khác giá base_price',
+    `max_quantity_override` smallint unsigned DEFAULT NULL,
+    `version` int unsigned NOT NULL DEFAULT '1',
     `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (`id`),
     UNIQUE KEY `uq_rsa_room_service` (`room_id`,`service_id`),
     KEY `idx_rsa_room` (`room_id`),
@@ -740,16 +748,23 @@ CREATE TABLE IF NOT EXISTS `booking_service_snapshots` (
     `service_id` bigint unsigned NOT NULL,
     `service_name` varchar(150) COLLATE utf8mb4_unicode_ci NOT NULL,
     `service_type` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'INCLUDED',
-    `category_name` varchar(150) COLLATE utf8mb4_unicode_ci NOT NULL,
-    `unit` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL,
+    `category_name` varchar(150) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'Dịch vụ phòng',
+    `unit` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'lần',
     `base_price` decimal(12,2) NOT NULL DEFAULT '0.00',
-    `unit_price` decimal(12,2) NOT NULL,
-    `quantity` smallint unsigned NOT NULL DEFAULT '1',
-    `total_amount` decimal(12,2) NOT NULL,
+    `unit_price` decimal(12,2) NOT NULL DEFAULT '0.00',
+    `quantity` smallint unsigned NOT NULL DEFAULT '0',
+    `discount_amount` decimal(12,2) NOT NULL DEFAULT '0.00',
+    `total_amount` decimal(12,2) NOT NULL DEFAULT '0.00',
     `is_complimentary` tinyint(1) NOT NULL DEFAULT '0',
+    `offer_mode` varchar(30) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    `benefit_source` varchar(30) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    `quota_cycle` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     `quota_included` smallint unsigned DEFAULT NULL,
     `quota_used` smallint unsigned NOT NULL DEFAULT '0',
     `quota_per_night` smallint unsigned DEFAULT NULL,
+    `applied_campaign_id` bigint unsigned DEFAULT NULL,
+    `applied_campaign_version` int unsigned DEFAULT NULL,
+    `assignment_version` int unsigned NOT NULL DEFAULT '1',
     `status` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ACTIVE',
     `note` text COLLATE utf8mb4_unicode_ci,
     `snapshotted_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1733,6 +1748,7 @@ CREATE TABLE IF NOT EXISTS `hotel_business_settings` (
   `allow_guest_room_number_reveal` TINYINT(1) NOT NULL DEFAULT 0,
   `free_early_checkin_minutes` SMALLINT UNSIGNED NOT NULL DEFAULT 60,
   `free_late_checkout_minutes` SMALLINT UNSIGNED NOT NULL DEFAULT 30,
+  `min_included_services` TINYINT UNSIGNED NOT NULL DEFAULT 3,
   `version` INT UNSIGNED NOT NULL DEFAULT 1,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -1768,6 +1784,9 @@ CREATE TABLE IF NOT EXISTS `room_units` (
   `operational_state` VARCHAR(20) NOT NULL DEFAULT 'IN_SERVICE',
   `operational_status` VARCHAR(30) NOT NULL DEFAULT 'ACTIVE',
   `last_cleaned_at` DATETIME NULL,
+  `cleaning_started_at` DATETIME NULL,
+  `cleaning_expected_ready_at` DATETIME NULL,
+  `last_checked_out_at` DATETIME NULL,
   `last_inspected_at` DATETIME NULL,
   `last_inspected_by` BIGINT UNSIGNED NULL,
   `notes` TEXT NULL,
@@ -1880,6 +1899,9 @@ CREATE TABLE IF NOT EXISTS `housekeeping_tasks` (
   `started_at` DATETIME NULL,
   `cleaned_at` DATETIME NULL,
   `inspected_at` DATETIME NULL,
+  `expected_duration_minutes` SMALLINT UNSIGNED NOT NULL DEFAULT 50,
+  `overdue_alert_threshold_minutes` SMALLINT UNSIGNED NOT NULL DEFAULT 70,
+  `overdue_alert_sent_at` DATETIME NULL,
   `checklist_json` JSON NULL,
   `issue_note` TEXT NULL,
   `rejection_reason` TEXT NULL,
@@ -2843,63 +2865,101 @@ INSERT INTO service_categories (id, code, name, description, icon, sort_order, s
     (9, 'FOOD_BEVERAGE', 'Đồ Uống & Giải Khát',      'Nước ngọt, nước khoáng, bia và cà phê hảo hạng',                'Coffee', 9, 'ACTIVE')
 ON DUPLICATE KEY UPDATE name = VALUES(name), description = VALUES(description), icon = VALUES(icon), sort_order = VALUES(sort_order);
 
--- 9.13 Seed Dịch Vụ Phòng Chuẩn (5 Dịch Vụ Miễn Phí Đi Kèm + 5 Dịch Vụ Trả Phí Add-on)
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Wifi Tốc Độ Cao', 'Internet wifi cáp quang băng thông rộng không giới hạn', 'phòng', 0, 1, 'INCLUDED', 'ACTIVE'
+-- 9.13 Seed Dịch Vụ Phòng Chuẩn (3 Dịch Vụ Miễn Phí Chung + Đặc Quyền Riêng Theo Hạng + Dịch Vụ Có Đơn Giá Dùng Chung)
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Wifi Tốc Độ Cao', 'Internet wifi cáp quang băng thông rộng không giới hạn', 'phòng', 0, 1, 1, 'INCLUDED', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'TECH_SUPPORT'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Wifi Tốc Độ Cao');
 
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Dọn Phòng Hàng Ngày', 'Thay drap, hút bụi, khử khuẩn và dọn dẹp buồng phòng mỗi ngày', 'ngày', 0, 1, 'INCLUDED', 'ACTIVE'
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Dọn Phòng Hàng Ngày', 'Thay drap, hút bụi, khử khuẩn và dọn dẹp buồng phòng mỗi ngày', 'ngày', 0, 1, 1, 'INCLUDED', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'HOUSEKEEPING'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Dọn Phòng Hàng Ngày');
 
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Trà & Cà Phê Miễn Phí', 'Gói trà túi lọc và cà phê hòa tan cao cấp kèm ấm đun siêu tốc tại phòng', 'ngày', 0, 1, 'INCLUDED', 'ACTIVE'
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Trà & Cà Phê Miễn Phí', 'Nước uống tiêu chuẩn, gói trà túi lọc và cà phê hòa tan cao cấp tại phòng', 'ngày', 0, 1, 1, 'INCLUDED', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'FOOD_BEVERAGE'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Trà & Cà Phê Miễn Phí');
 
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Khăn Tắm & Đồ Vệ Sinh Cá Nhân', 'Bộ khăn bông, bàn chải, kem đánh răng, dầu gội, sữa tắm chất lượng cao', 'lần', 0, 1, 'INCLUDED', 'ACTIVE'
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Khăn Tắm & Đồ Vệ Sinh Cá Nhân', 'Bộ khăn bông, bàn chải, kem đánh răng, dầu gội, sữa tắm chất lượng cao', 'lần', 0, 1, 0, 'INCLUDED', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'HOUSEKEEPING'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Khăn Tắm & Đồ Vệ Sinh Cá Nhân');
 
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Dịch Vụ Báo Thức & Hỗ Trợ 24/7', 'Lễ tân trực hotline hỗ trợ thông tin và báo thức cuộc gọi theo yêu cầu', 'lần', 0, 1, 'INCLUDED', 'ACTIVE'
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Phòng Chờ Cao Cấp Riêng (Executive Lounge)', 'Đặc quyền sử dụng phòng chờ hạng sang riêng biệt kèm trà chiều & đồ uống nhẹ', 'phòng', 0, 1, 0, 'INCLUDED', 'ACTIVE'
+FROM service_categories c WHERE c.code = 'CONCIERGE'
+AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Phòng Chờ Cao Cấp Riêng (Executive Lounge)');
+
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Dịch Vụ Báo Thức & Hỗ Trợ 24/7', 'Lễ tân trực hotline hỗ trợ thông tin và báo thức cuộc gọi theo yêu cầu', 'lần', 0, 1, 0, 'INCLUDED', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'CONCIERGE'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Dịch Vụ Báo Thức & Hỗ Trợ 24/7');
 
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Buffet Ăn Sáng Quốc Tế', 'Tiệc buffet sáng phong phú món Á - Âu tại nhà hàng khách sạn', 'người', 150000, 0, 'ADD_ON', 'ACTIVE'
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Buffet Ăn Sáng Quốc Tế', 'Tiệc buffet sáng phong phú món Á - Âu tại nhà hàng khách sạn', 'suất', 150000, 0, 0, 'ADD_ON', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'FOODFAST'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Buffet Ăn Sáng Quốc Tế');
 
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Giặt Sấy & Ủi Quần Áo Lấy Liền', 'Dịch vụ giặt sấy thơm tho và ủi phẳng trả đồ trong vòng 4 tiếng', 'kg', 60000, 0, 'ADD_ON', 'ACTIVE'
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Giặt Sấy & Ủi Quần Áo Lấy Liền', 'Dịch vụ giặt sấy thơm tho và ủi phẳng trả đồ trong vòng 4 tiếng', 'kg', 60000, 0, 0, 'ADD_ON', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'LAUNDRY'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Giặt Sấy & Ủi Quần Áo Lấy Liền');
 
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Massage Thảo Dược Toàn Thân (60 Phút)', 'Liệu trình massage thư giãn với tinh dầu tự nhiên tại phòng hoặc spa', 'giờ', 350000, 0, 'ADD_ON', 'ACTIVE'
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Massage Thảo Dược Toàn Thân (60 Phút)', 'Liệu trình massage thư giãn với tinh dầu tự nhiên tại phòng hoặc spa', 'lượt', 350000, 0, 0, 'ADD_ON', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'SPA_WELLNESS'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Massage Thảo Dược Toàn Thân (60 Phút)');
 
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Đưa Đón Sân Bay Riêng 4 Chỗ', 'Xe đón hoặc tiễn sân bay sang trọng, tài xế đúng giờ và nhiệt tình', 'chuyến', 250000, 0, 'ADD_ON', 'ACTIVE'
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Đưa Đón Sân Bay Riêng 4 Chỗ', 'Xe đón hoặc tiễn sân bay sang trọng, tài xế đúng giờ và nhiệt tình', 'chuyến', 250000, 0, 0, 'ADD_ON', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'TRANSPORT'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Đưa Đón Sân Bay Riêng 4 Chỗ');
 
-INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, service_type, status)
-SELECT c.id, 'Trông Trẻ Theo Giờ Tại Phòng', 'Nhân viên trông trẻ được đào tạo nghiệp vụ, an toàn và chu đáo', 'giờ', 100000, 0, 'ADD_ON', 'ACTIVE'
+INSERT INTO room_services (category_id, name, description, unit, base_price, is_complimentary, is_global_complimentary, service_type, status)
+SELECT c.id, 'Trông Trẻ Theo Giờ Tại Phòng', 'Nhân viên trông trẻ được đào tạo nghiệp vụ, an toàn và chu đáo', 'giờ', 100000, 0, 0, 'ADD_ON', 'ACTIVE'
 FROM service_categories c WHERE c.code = 'CHILDCARE'
 AND NOT EXISTS (SELECT 1 FROM room_services rs WHERE rs.name = 'Trông Trẻ Theo Giờ Tại Phòng');
 
--- 9.14 Gán Mặc Định Toàn Bộ Dịch Vụ Miễn Phí Cho Toàn Bộ Các Phòng
-INSERT IGNORE INTO room_service_assignments (room_id, service_id, is_complimentary)
-SELECT r.id, rs.id, 1
+-- 9.14 Gán Dịch Vụ Khởi Tạo Theo Phân Tầng Hạng Phòng (Miễn phí chung + Đặc quyền định mức theo hạng + Bán thêm)
+INSERT IGNORE INTO room_service_assignments (room_id, service_id, is_complimentary, offer_mode, included_quantity, quota_cycle, allow_extra_purchase)
+SELECT r.id, rs.id, 1, 'GLOBAL_INCLUDED', NULL, 'UNLIMITED', 0
 FROM rooms r
 CROSS JOIN room_services rs
-WHERE rs.is_complimentary = 1;
+WHERE rs.is_global_complimentary = 1;
+
+-- Seed mẫu Buffet sáng: Standard bán thêm 150.000đ/suất; Deluxe & Suite đã gồm 2 suất/phòng/đêm và cho phép mua vượt
+INSERT IGNORE INTO room_service_assignments (room_id, service_id, is_complimentary, offer_mode, included_quantity, quota_cycle, allow_extra_purchase)
+SELECT r.id, rs.id,
+       CASE WHEN LOWER(r.name) LIKE '%deluxe%' OR LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%' THEN 1 ELSE 0 END,
+       CASE WHEN LOWER(r.name) LIKE '%deluxe%' OR LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%' THEN 'INCLUDED_QUOTA' ELSE 'PAID_ADDON' END,
+       CASE WHEN LOWER(r.name) LIKE '%deluxe%' OR LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%' THEN 2 ELSE NULL END,
+       CASE WHEN LOWER(r.name) LIKE '%deluxe%' OR LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%' THEN 'PER_NIGHT' ELSE NULL END,
+       1
+FROM rooms r
+CROSS JOIN room_services rs
+WHERE rs.name = 'Buffet Ăn Sáng Quốc Tế';
+
+-- Seed mẫu Massage 60 phút: Standard không cung cấp; Deluxe bán thêm 350.000đ/lượt; Suite đã gồm 1 lượt/kỳ ở và cho phép mua vượt
+INSERT IGNORE INTO room_service_assignments (room_id, service_id, is_complimentary, offer_mode, included_quantity, quota_cycle, allow_extra_purchase)
+SELECT r.id, rs.id,
+       CASE WHEN LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%' THEN 1 ELSE 0 END,
+       CASE WHEN LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%' THEN 'INCLUDED_QUOTA' ELSE 'PAID_ADDON' END,
+       CASE WHEN LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%' THEN 1 ELSE NULL END,
+       CASE WHEN LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%' THEN 'PER_STAY' ELSE NULL END,
+       1
+FROM rooms r
+CROSS JOIN room_services rs
+WHERE rs.name = 'Massage Thảo Dược Toàn Thân (60 Phút)'
+  AND (LOWER(r.name) LIKE '%deluxe%' OR LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%');
+
+-- Seed mẫu Phòng chờ cao cấp riêng: Chỉ dành riêng cho hạng Suite / Villa (miễn phí đã bao gồm)
+INSERT IGNORE INTO room_service_assignments (room_id, service_id, is_complimentary, offer_mode, included_quantity, quota_cycle, allow_extra_purchase)
+SELECT r.id, rs.id, 1, 'INCLUDED_ALL', NULL, 'UNLIMITED', 0
+FROM rooms r
+CROSS JOIN room_services rs
+WHERE rs.name = 'Phòng Chờ Cao Cấp Riêng (Executive Lounge)'
+  AND (LOWER(r.name) LIKE '%suite%' OR LOWER(r.name) LIKE '%villa%');
 
 -- 9.15 Seed Danh Mục Kỹ Năng Nghiệp Vụ Chuẩn (Skill Categories)
 INSERT INTO skill_categories (code, name, description, department, weight_multiplier, status) VALUES
@@ -3230,24 +3290,139 @@ BEGIN
         ALTER TABLE `folio_settlements` ADD COLUMN `idempotency_key` VARCHAR(180) NULL;
     END IF;
 
+    -- 11B. Đồng bộ cột phân tầng quyền lợi dịch vụ theo hạng phòng (room_services, hotel_business_settings, room_service_assignments, booking_service_snapshots)
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_services' AND COLUMN_NAME = 'is_global_complimentary') THEN
+        ALTER TABLE `room_services` ADD COLUMN `is_global_complimentary` TINYINT(1) NOT NULL DEFAULT 0 AFTER `is_complimentary`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hotel_business_settings' AND COLUMN_NAME = 'min_included_services') THEN
+        ALTER TABLE `hotel_business_settings` ADD COLUMN `min_included_services` TINYINT UNSIGNED NOT NULL DEFAULT 3 AFTER `free_late_checkout_minutes`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_service_assignments' AND COLUMN_NAME = 'offer_mode') THEN
+        ALTER TABLE `room_service_assignments` ADD COLUMN `offer_mode` VARCHAR(30) NOT NULL DEFAULT 'PAID_ADDON' AFTER `is_complimentary`;
+        UPDATE `room_service_assignments` SET `offer_mode` = CASE WHEN `is_complimentary` = 1 THEN 'INCLUDED_ALL' ELSE 'PAID_ADDON' END;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_service_assignments' AND COLUMN_NAME = 'included_quantity') THEN
+        ALTER TABLE `room_service_assignments` ADD COLUMN `included_quantity` SMALLINT UNSIGNED DEFAULT NULL AFTER `offer_mode`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_service_assignments' AND COLUMN_NAME = 'quota_cycle') THEN
+        ALTER TABLE `room_service_assignments` ADD COLUMN `quota_cycle` VARCHAR(20) DEFAULT NULL AFTER `included_quantity`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_service_assignments' AND COLUMN_NAME = 'allow_extra_purchase') THEN
+        ALTER TABLE `room_service_assignments` ADD COLUMN `allow_extra_purchase` TINYINT(1) NOT NULL DEFAULT 0 AFTER `quota_cycle`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_service_assignments' AND COLUMN_NAME = 'max_quantity_override') THEN
+        ALTER TABLE `room_service_assignments` ADD COLUMN `max_quantity_override` SMALLINT UNSIGNED DEFAULT NULL AFTER `custom_price`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_service_assignments' AND COLUMN_NAME = 'version') THEN
+        ALTER TABLE `room_service_assignments` ADD COLUMN `version` INT UNSIGNED NOT NULL DEFAULT 1 AFTER `max_quantity_override`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_service_assignments' AND COLUMN_NAME = 'updated_at') THEN
+        ALTER TABLE `room_service_assignments` ADD COLUMN `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP AFTER `created_at`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_service_snapshots' AND COLUMN_NAME = 'discount_amount') THEN
+        ALTER TABLE `booking_service_snapshots` ADD COLUMN `discount_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00 AFTER `quantity`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_service_snapshots' AND COLUMN_NAME = 'offer_mode') THEN
+        ALTER TABLE `booking_service_snapshots` ADD COLUMN `offer_mode` VARCHAR(30) DEFAULT NULL AFTER `is_complimentary`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_service_snapshots' AND COLUMN_NAME = 'benefit_source') THEN
+        ALTER TABLE `booking_service_snapshots` ADD COLUMN `benefit_source` VARCHAR(30) DEFAULT NULL AFTER `offer_mode`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_service_snapshots' AND COLUMN_NAME = 'quota_cycle') THEN
+        ALTER TABLE `booking_service_snapshots` ADD COLUMN `quota_cycle` VARCHAR(20) DEFAULT NULL AFTER `benefit_source`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_service_snapshots' AND COLUMN_NAME = 'applied_campaign_id') THEN
+        ALTER TABLE `booking_service_snapshots` ADD COLUMN `applied_campaign_id` BIGINT UNSIGNED DEFAULT NULL AFTER `quota_per_night`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_service_snapshots' AND COLUMN_NAME = 'applied_campaign_version') THEN
+        ALTER TABLE `booking_service_snapshots` ADD COLUMN `applied_campaign_version` INT UNSIGNED DEFAULT NULL AFTER `applied_campaign_id`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_service_snapshots' AND COLUMN_NAME = 'assignment_version') THEN
+        ALTER TABLE `booking_service_snapshots` ADD COLUMN `assignment_version` INT UNSIGNED NOT NULL DEFAULT 1 AFTER `applied_campaign_version`;
+    END IF;
+
+    -- 11C. Bảng mã vé từng phòng thuộc cùng 1 Hóa đơn (booking_order_tickets: VE001, VE002...) & khoảng đệm vệ sinh 50 phút sau trả phòng
+    CREATE TABLE IF NOT EXISTS `booking_order_tickets` (
+      `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      `booking_id` BIGINT UNSIGNED NOT NULL,
+      `booking_room_id` BIGINT UNSIGNED NULL,
+      `hotel_id` BIGINT UNSIGNED NOT NULL,
+      `ticket_index` SMALLINT UNSIGNED NOT NULL,
+      `ticket_label` VARCHAR(20) NOT NULL,
+      `ticket_code` VARCHAR(64) NOT NULL,
+      `room_type_id` BIGINT UNSIGNED NOT NULL,
+      `room_type_name` VARCHAR(150) NOT NULL,
+      `allocated_unit_id` BIGINT UNSIGNED NULL,
+      `allocated_room_number` VARCHAR(40) NULL,
+      `adults_count` SMALLINT UNSIGNED NOT NULL DEFAULT 2,
+      `children_count` SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+      `guest_name` VARCHAR(150) NULL,
+      `room_gross_amount` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+      `room_discount_amount` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+      `room_net_amount` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+      `service_gross_amount` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+      `service_discount_amount` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+      `service_net_amount` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+      `allocated_payable_amount` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+      `services_json` JSON NULL,
+      `ticket_status` VARCHAR(35) NOT NULL DEFAULT 'PAYMENT_PENDING',
+      `arrived_waiting_at` DATETIME NULL,
+      `checked_in_at` DATETIME NULL,
+      `checked_in_by` BIGINT UNSIGNED NULL,
+      `checked_out_at` DATETIME NULL,
+      `checked_out_by` BIGINT UNSIGNED NULL,
+      `cleaning_task_id` BIGINT UNSIGNED NULL,
+      `last_command_id` VARCHAR(100) NULL,
+      `version` INT UNSIGNED NOT NULL DEFAULT 1,
+      `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      PRIMARY KEY (`id`),
+      UNIQUE KEY `uq_order_ticket_code` (`ticket_code`),
+      UNIQUE KEY `uq_order_ticket_booking_seq` (`booking_id`, `ticket_index`),
+      KEY `ix_order_tickets_hotel_status` (`hotel_id`, `ticket_status`),
+      KEY `ix_order_tickets_allocated_unit` (`allocated_unit_id`, `ticket_status`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_units' AND COLUMN_NAME = 'cleaning_started_at') THEN
+        ALTER TABLE `room_units` ADD COLUMN `cleaning_started_at` DATETIME NULL AFTER `last_cleaned_at`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_units' AND COLUMN_NAME = 'cleaning_expected_ready_at') THEN
+        ALTER TABLE `room_units` ADD COLUMN `cleaning_expected_ready_at` DATETIME NULL AFTER `cleaning_started_at`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_units' AND COLUMN_NAME = 'last_checked_out_at') THEN
+        ALTER TABLE `room_units` ADD COLUMN `last_checked_out_at` DATETIME NULL AFTER `cleaning_expected_ready_at`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'housekeeping_tasks' AND COLUMN_NAME = 'expected_duration_minutes') THEN
+        ALTER TABLE `housekeeping_tasks` ADD COLUMN `expected_duration_minutes` SMALLINT UNSIGNED NOT NULL DEFAULT 50 AFTER `inspected_at`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'housekeeping_tasks' AND COLUMN_NAME = 'overdue_alert_threshold_minutes') THEN
+        ALTER TABLE `housekeeping_tasks` ADD COLUMN `overdue_alert_threshold_minutes` SMALLINT UNSIGNED NOT NULL DEFAULT 70 AFTER `expected_duration_minutes`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'housekeeping_tasks' AND COLUMN_NAME = 'overdue_alert_sent_at') THEN
+        ALTER TABLE `housekeeping_tasks` ADD COLUMN `overdue_alert_sent_at` DATETIME NULL AFTER `overdue_alert_threshold_minutes`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_price_quotes' AND COLUMN_NAME = 'ticket_lines_json') THEN
+        ALTER TABLE `booking_price_quotes` ADD COLUMN `ticket_lines_json` JSON NULL AFTER `applied_campaigns_json`;
+    END IF;
+
     -- 12. Cập nhật Check Constraints trạng thái cho bookings, booking_status_logs & payment_transactions
     IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings' AND CONSTRAINT_NAME = 'chk_bookings_status') THEN
         ALTER TABLE `bookings` DROP CHECK `chk_bookings_status`;
     END IF;
     ALTER TABLE `bookings` ADD CONSTRAINT `chk_bookings_status`
-        CHECK (`status` IN ('PAYMENT_PENDING','PENDING','CONFIRMED','REJECTED','CHECKED_IN','COMPLETED','CANCELLED','PAYMENT_EXPIRED','PAYMENT_REVIEW','NO_SHOW','CLOSED_NO_SHOW'));
+        CHECK (`status` IN ('PAYMENT_PENDING','PENDING','CONFIRMED','REJECTED','CHECKED_IN','COMPLETED','CANCELLED','PAYMENT_EXPIRED','PAYMENT_FAILED','PAYMENT_REVIEW','NO_SHOW','CLOSED_NO_SHOW'));
 
     IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_status_logs' AND CONSTRAINT_NAME = 'chk_booking_status_logs_new_status') THEN
         ALTER TABLE `booking_status_logs` DROP CHECK `chk_booking_status_logs_new_status`;
     END IF;
     ALTER TABLE `booking_status_logs` ADD CONSTRAINT `chk_booking_status_logs_new_status`
-        CHECK (`new_status` IN ('PAYMENT_PENDING','PENDING','CONFIRMED','REJECTED','CHECKED_IN','COMPLETED','CANCELLED','PAYMENT_EXPIRED','PAYMENT_REVIEW','NO_SHOW','CLOSED_NO_SHOW'));
+        CHECK (`new_status` IN ('PAYMENT_PENDING','PENDING','CONFIRMED','REJECTED','CHECKED_IN','COMPLETED','CANCELLED','PAYMENT_EXPIRED','PAYMENT_FAILED','PAYMENT_REVIEW','NO_SHOW','CLOSED_NO_SHOW'));
 
     IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_status_logs' AND CONSTRAINT_NAME = 'chk_booking_status_logs_old_status') THEN
         ALTER TABLE `booking_status_logs` DROP CHECK `chk_booking_status_logs_old_status`;
     END IF;
     ALTER TABLE `booking_status_logs` ADD CONSTRAINT `chk_booking_status_logs_old_status`
-        CHECK (`old_status` IS NULL OR `old_status` IN ('PAYMENT_PENDING','PENDING','CONFIRMED','REJECTED','CHECKED_IN','COMPLETED','CANCELLED','PAYMENT_EXPIRED','PAYMENT_REVIEW','NO_SHOW','CLOSED_NO_SHOW'));
+        CHECK (`old_status` IS NULL OR `old_status` IN ('PAYMENT_PENDING','PENDING','CONFIRMED','REJECTED','CHECKED_IN','COMPLETED','CANCELLED','PAYMENT_EXPIRED','PAYMENT_FAILED','PAYMENT_REVIEW','NO_SHOW','CLOSED_NO_SHOW'));
 
     IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'payment_transactions' AND CONSTRAINT_NAME = 'chk_payment_transactions_status') THEN
         ALTER TABLE `payment_transactions` DROP CHECK `chk_payment_transactions_status`;
@@ -3259,6 +3434,80 @@ DELIMITER ;
 
 CALL SyncExistingDatabaseColumns();
 DROP PROCEDURE IF EXISTS SyncExistingDatabaseColumns;
+
+-- Bảng lưu hồ sơ báo cáo sự cố phòng khi khách tới Check-in, tạm hoãn xử lý triệt để bởi Quản lý và bù trừ đổi phòng cùng hạng (0đ phụ thu)
+CREATE TABLE IF NOT EXISTS `checkin_room_incidents` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `hotel_id` BIGINT UNSIGNED NOT NULL,
+  `booking_id` BIGINT UNSIGNED NOT NULL,
+  `ticket_id` BIGINT UNSIGNED NULL,
+  `ticket_label` VARCHAR(20) NULL,
+  `defective_unit_id` BIGINT UNSIGNED NOT NULL,
+  `defective_room_number` VARCHAR(40) NOT NULL,
+  `room_type_id` BIGINT UNSIGNED NOT NULL,
+  `room_type_name` VARCHAR(150) NOT NULL,
+  `incident_category` VARCHAR(40) NOT NULL DEFAULT 'OTHER',
+  `severity` VARCHAR(20) NOT NULL DEFAULT 'HIGH',
+  `incident_description` TEXT NOT NULL,
+  `status` VARCHAR(45) NOT NULL DEFAULT 'REPORTED_AWAITING_MANAGER',
+  `reported_by_staff_id` BIGINT UNSIGNED NOT NULL,
+  `reported_at` DATETIME NOT NULL,
+  `manager_reviewed_by_id` BIGINT UNSIGNED NULL,
+  `manager_reviewed_at` DATETIME NULL,
+  `manager_remediation_note` TEXT NULL,
+  `substitute_unit_id` BIGINT UNSIGNED NULL,
+  `substitute_room_number` VARCHAR(40) NULL,
+  `substitute_room_type_id` BIGINT UNSIGNED NULL,
+  `substitute_room_type_name` VARCHAR(150) NULL,
+  `compensated_swapped_by_id` BIGINT UNSIGNED NULL,
+  `compensated_swapped_at` DATETIME NULL,
+  `defective_resolved_by_id` BIGINT UNSIGNED NULL,
+  `defective_resolved_at` DATETIME NULL,
+  `resolution_note` TEXT NULL,
+  `remediation_task_id` BIGINT UNSIGNED NULL,
+  `command_id` VARCHAR(120) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `ix_checkin_incidents_hotel_status` (`hotel_id`, `status`),
+  KEY `ix_checkin_incidents_booking` (`booking_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Bảng Quản lý khách sạn quy định mức lệ phí Check-in sớm theo từng hạng phòng (Standard = 0đ, Deluxe/Suite trở lên = mức phí vừa phải)
+CREATE TABLE IF NOT EXISTS `hotel_early_checkin_fee_policies` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `hotel_id` BIGINT UNSIGNED NOT NULL,
+  `room_type_id` BIGINT UNSIGNED NOT NULL,
+  `tier_group` VARCHAR(30) NOT NULL DEFAULT 'STANDARD',
+  `charge_early_fee` TINYINT(1) NOT NULL DEFAULT 0,
+  `early_fee_vnd` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  `policy_note` VARCHAR(300) NULL,
+  `updated_by_manager_id` BIGINT UNSIGNED NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_early_fee_hotel_room_type` (`hotel_id`, `room_type_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Bảng ghi nhận chứng từ thu lệ phí Check-in sớm tại quầy bởi nhân viên lễ tân phục vụ hóa đơn (hoặc Quản lý)
+CREATE TABLE IF NOT EXISTS `early_checkin_fee_settlements` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `hotel_id` BIGINT UNSIGNED NOT NULL,
+  `booking_id` BIGINT UNSIGNED NOT NULL,
+  `total_fee_vnd` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  `payment_method` VARCHAR(30) NOT NULL DEFAULT 'CASH',
+  `receipt_ref` VARCHAR(120) NULL,
+  `waived_by_manager` TINYINT(1) NOT NULL DEFAULT 0,
+  `waiver_reason` VARCHAR(300) NULL,
+  `line_items_json` TEXT NULL,
+  `collected_by_staff_id` BIGINT UNSIGNED NOT NULL,
+  `operator_role_mode` VARCHAR(40) NOT NULL,
+  `collected_at` DATETIME NOT NULL,
+  `command_id` VARCHAR(120) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `ix_early_fee_settlement_booking` (`booking_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Bật lại kiểm tra foreign key sau khi hoàn tất toàn bộ cấu trúc và dữ liệu
 SET FOREIGN_KEY_CHECKS = 1;

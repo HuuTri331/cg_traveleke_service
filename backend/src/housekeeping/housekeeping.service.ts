@@ -25,6 +25,10 @@ import {
   assertFourEyesInspection,
   resolveUnitStateAfterInspection,
 } from './housekeeping-policy';
+import {
+  POST_CHECKOUT_CLEANING_BUFFER_MINUTES,
+  POST_CHECKOUT_OVERDUE_ALERT_MINUTES,
+} from './post-checkout-cleaning.service';
 
 export interface CreateHousekeepingFromCheckoutPayload {
   hotelId: string;
@@ -77,9 +81,10 @@ export class HousekeepingService {
       return existing;
     }
 
+    const now = new Date();
     const dueAt = payload.dueAt
       ? new Date(payload.dueAt)
-      : new Date(Date.now() + 90 * 60 * 1000);
+      : new Date(now.getTime() + POST_CHECKOUT_CLEANING_BUFFER_MINUTES * 60 * 1000);
 
     const task = this.taskRepo.create({
       hotelId: String(payload.hotelId),
@@ -90,6 +95,8 @@ export class HousekeepingService {
       priority: payload.nextArrivalBookingId ? 'URGENT' : 'NORMAL',
       status: HousekeepingTaskStatus.OPEN,
       dueAt,
+      expectedDurationMinutes: POST_CHECKOUT_CLEANING_BUFFER_MINUTES,
+      overdueAlertThresholdMinutes: POST_CHECKOUT_OVERDUE_ALERT_MINUTES,
       sourceEventKey: sourceKey,
       version: 1,
     });
@@ -110,9 +117,77 @@ export class HousekeepingService {
     await this.assertHotelStaffScope(actor, String(hotelId));
     const where: any = { hotelId: String(hotelId) };
     if (status) where.status = status;
-    return this.taskRepo.find({
+    const list = await this.taskRepo.find({
       where,
       order: { dueAt: 'ASC', id: 'ASC' },
+    });
+
+    if (list.length === 0) return list;
+
+    const unitIds = Array.from(new Set(list.map((t) => String(t.unitId)).filter(Boolean)));
+    const units =
+      unitIds.length > 0 && typeof this.roomUnitRepo?.find === 'function'
+        ? await this.roomUnitRepo
+            .find({
+              where: unitIds.map((id) => ({ id })),
+            })
+            .catch(() => [])
+        : [];
+    const unitMap = new Map(units.map((u) => [String(u.id), u]));
+
+    const waitingByUnit = new Map<string, string[]>();
+    if (unitIds.length > 0 && typeof this.dataSource?.query === 'function') {
+      try {
+        const ph = unitIds.map(() => '?').join(',');
+        const waitingRows = await this.dataSource.query(
+          `SELECT t.allocated_unit_id AS unitId, t.ticket_label AS ticketLabel, b.booking_code AS bookingCode
+           FROM booking_order_tickets t
+           INNER JOIN bookings b ON b.id = t.booking_id
+           WHERE t.allocated_unit_id IN (${ph})
+             AND t.ticket_status = 'ARRIVED_WAITING_CLEANING'`,
+          unitIds,
+        );
+        if (Array.isArray(waitingRows)) {
+          for (const wr of waitingRows) {
+            const uKey = String(wr.unitId);
+            if (!waitingByUnit.has(uKey)) waitingByUnit.set(uKey, []);
+            waitingByUnit.get(uKey)!.push(`${wr.bookingCode} (${wr.ticketLabel})`);
+          }
+        }
+      } catch {
+        // Bỏ qua nếu mock test chưa có bảng
+      }
+    }
+
+    const nowMs = Date.now();
+    return list.map((t) => {
+      const unit = unitMap.get(String(t.unitId));
+      const expectedDuration = Number(t.expectedDurationMinutes || POST_CHECKOUT_CLEANING_BUFFER_MINUTES);
+      const alertThreshold = Number(t.overdueAlertThresholdMinutes || POST_CHECKOUT_OVERDUE_ALERT_MINUTES);
+      const startMs = t.startedAt ? new Date(t.startedAt).getTime() : null;
+      const expectedReadyMs =
+        startMs !== null
+          ? startMs + expectedDuration * 60 * 1000
+          : t.dueAt
+            ? new Date(t.dueAt).getTime()
+            : null;
+      const elapsedMinutes = startMs !== null ? Math.max(0, Math.floor((nowMs - startMs) / 60000)) : 0;
+      const remainingMinutes =
+        expectedReadyMs !== null && t.status !== HousekeepingTaskStatus.INSPECTED_READY
+          ? Math.max(0, Math.ceil((expectedReadyMs - nowMs) / 60000))
+          : 0;
+      const isActive = t.status !== HousekeepingTaskStatus.INSPECTED_READY && t.status !== HousekeepingTaskStatus.CANCELLED;
+
+      return Object.assign(t, {
+        roomNumber: unit?.roomNumber || String(t.unitId),
+        housekeepingState: unit?.housekeepingState || null,
+        expectedReadyAt: expectedReadyMs !== null ? new Date(expectedReadyMs).toISOString() : null,
+        elapsedCleaningMinutes: elapsedMinutes,
+        remainingCleaningMinutes: remainingMinutes,
+        isOverdue50Minutes: Boolean(isActive && startMs !== null && nowMs - startMs > expectedDuration * 60 * 1000),
+        isOverdue70Minutes: Boolean(isActive && startMs !== null && nowMs - startMs > alertThreshold * 60 * 1000),
+        waitingGuestLabels: waitingByUnit.get(String(t.unitId)) || [],
+      });
     });
   }
 
@@ -131,11 +206,30 @@ export class HousekeepingService {
     }
 
     const prev = task.status;
+    // Giữ nguyên mốc bắt đầu đầu tiên nếu phòng bị yêu cầu dọn lại (Chương 06.5.3: không reset đồng hồ 70 phút)
+    const effectiveStart = task.startedAt ? new Date(task.startedAt) : new Date();
+    const durationMin = Number(task.expectedDurationMinutes || POST_CHECKOUT_CLEANING_BUFFER_MINUTES);
+    const expectedReady = new Date(effectiveStart.getTime() + durationMin * 60 * 1000);
+
     task.status = HousekeepingTaskStatus.IN_PROGRESS;
     task.assignedTo = String(actor.id);
-    task.startedAt = new Date();
+    task.startedAt = effectiveStart;
+    task.dueAt = expectedReady;
     task.version += 1;
     const saved = await this.taskRepo.save(task);
+
+    if (typeof this.roomUnitRepo?.update === 'function') {
+      await this.roomUnitRepo
+        .update(
+          { id: String(task.unitId) },
+          {
+            housekeepingState: RoomUnitHousekeepingState.CLEANING,
+            cleaningStartedAt: effectiveStart,
+            cleaningExpectedReadyAt: expectedReady,
+          },
+        )
+        .catch(() => undefined);
+    }
 
     await this.eventRepo.save(
       this.eventRepo.create({
@@ -182,6 +276,10 @@ export class HousekeepingService {
       task.inspectedAt = new Date();
       unit.housekeepingState = nextState;
       unit.lastCleanedAt = task.cleanedAt;
+      if (nextState === RoomUnitHousekeepingState.READY) {
+        unit.cleaningStartedAt = null;
+        unit.cleaningExpectedReadyAt = null;
+      }
       await this.roomUnitRepo.save(unit);
     } else {
       task.status = HousekeepingTaskStatus.CLEANED;
@@ -241,10 +339,14 @@ export class HousekeepingService {
       unit.housekeepingState = resultingUnitState;
       unit.lastInspectedAt = task.inspectedAt;
       unit.lastInspectedBy = String(actor.id);
+      if (resultingUnitState === RoomUnitHousekeepingState.READY) {
+        unit.cleaningStartedAt = null;
+        unit.cleaningExpectedReadyAt = null;
+      }
     } else {
       task.status = HousekeepingTaskStatus.OPEN;
       task.issueNote = note || 'Không đạt nghiệm thu buồng phòng, yêu cầu dọn lại.';
-      unit.housekeepingState = RoomUnitHousekeepingState.DIRTY;
+      unit.housekeepingState = RoomUnitHousekeepingState.CLEANING;
     }
 
     task.version += 1;

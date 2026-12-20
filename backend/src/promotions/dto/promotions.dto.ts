@@ -10,6 +10,7 @@ import {
   IsString,
   Max,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -171,15 +172,80 @@ export class SelectedServiceLineInputDto {
   @IsNotEmpty()
   serviceId!: string;
 
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
   @Max(50)
-  quantity!: number;
+  quantity?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(200)
+  totalQuantity?: number;
+
+  @IsOptional()
+  @IsArray()
+  @Type(() => Number)
+  @IsInt({ each: true })
+  @Min(0, { each: true })
+  @Max(50, { each: true })
+  roomQuantities?: number[];
+}
+
+export class QuoteRoomLineItemDto {
+  @IsOptional()
+  @IsString()
+  clientItemId?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  roomId!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(20)
+  roomCount!: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  adultsCount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  childrenCount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  totalGuests?: number;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  guestNames?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => SelectedServiceLineInputDto)
+  selectedServices?: SelectedServiceLineInputDto[];
 }
 
 export class CalculateQuoteDto {
-  @IsString() @IsNotEmpty() roomId!: string;
+  @ValidateIf((o: CalculateQuoteDto) => !Array.isArray(o.items) || o.items.length === 0)
+  @IsString()
+  @IsNotEmpty()
+  roomId?: string;
+
   @IsString() @IsOptional() hotelId?: string;
   @IsString() @IsNotEmpty() checkInAt!: string;
   @IsString() @IsNotEmpty() checkOutAt!: string;
@@ -192,6 +258,12 @@ export class CalculateQuoteDto {
   @ValidateNested({ each: true })
   @Type(() => SelectedServiceLineInputDto)
   selectedServices?: SelectedServiceLineInputDto[];
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => QuoteRoomLineItemDto)
+  items?: QuoteRoomLineItemDto[];
 }
 
 export class AcceptConsentDto {

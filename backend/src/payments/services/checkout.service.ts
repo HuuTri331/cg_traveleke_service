@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In, Repository } from 'typeorm';
@@ -31,15 +32,24 @@ import {
 import { BookingPriceQuote } from '../../promotions/entities/booking-price-quote.entity';
 import {
   computeBundledInvoiceQuote,
+  enumerateStayNights,
   hasCampaignEnded,
   hasRemainingCampaignBudget,
-  isCampaignBookableAt,
   ServiceCatalogRecord,
+  toLocalHotelDate,
   validateRoomGuestCapacity,
 } from '../../promotions/promotion-engine';
+import { isPublishedCampaignAvailableForDirectQuote } from '../../promotions/pre-payment-direct-discount-policy';
 import { notifyNextJsPromotionRevalidate } from '../../promotions/nextjs-revalidator';
 import { RoomService, ServiceType } from '../../services/entities/room-service.entity';
 import { BookingServiceSnapshot } from '../../services/entities/booking-service-snapshot.entity';
+import { BookingAbuseGuardService } from './booking-abuse-guard.service';
+import { MultiRoomInvoiceService } from './multi-room-invoice.service';
+import {
+  loadEffectiveRoomTierCatalogFromDataSource,
+  resolvePreBookingTierServiceSelections,
+  ResolvedTierServiceBreakdown,
+} from '../../rooms/room-service-tier-policy';
 
 const POST_PAYMENT_BOOKING_STATUSES: BookingStatus[] = [
   BookingStatus.PENDING,
@@ -69,6 +79,10 @@ export class CheckoutService {
     private readonly vnpayService: VnpayService,
     private readonly inventoryService: InventoryService,
     private readonly outboxService: OutboxService,
+    @Optional()
+    private readonly abuseGuardService?: BookingAbuseGuardService,
+    @Optional()
+    private readonly multiRoomInvoiceService?: MultiRoomInvoiceService,
   ) {}
 
   /**
@@ -81,7 +95,13 @@ export class CheckoutService {
       Array.isArray(dto.selectedServices) && dto.selectedServices.length > 0
         ? `:svc[${[...dto.selectedServices]
             .sort((a, b) => String(a.serviceId).localeCompare(String(b.serviceId), 'en', { numeric: true }))
-            .map((s) => `${s.serviceId}x${s.quantity}`)
+            .map((s) =>
+              Array.isArray(s.roomQuantities)
+                ? `${s.serviceId}xR(${s.roomQuantities.join('|')})`
+                : s.totalQuantity !== undefined
+                  ? `${s.serviceId}xT${s.totalQuantity}`
+                  : `${s.serviceId}x${s.quantity}`,
+            )
             .join(',')}]`
         : '';
     const payload = `${userId}:${dto.roomId}:${dto.checkInAt}:${dto.checkOutAt}:${dto.roomCount}:${dto.totalGuests}${childrenPart}${servicesPart}${quotePart}`;
@@ -99,6 +119,24 @@ export class CheckoutService {
     if (!userId || String(userId).trim() === '') {
       throw new ForbiddenException('Vui lòng đăng nhập tài khoản khách hàng trước khi vào trang thanh toán.');
     }
+
+    // Luồng Hóa đơn gộp nhiều loại phòng / nhiều dòng phòng được tách sang service độc lập
+    if (Array.isArray(dto.items) && dto.items.length > 0) {
+      if (!this.multiRoomInvoiceService) {
+        throw new BadRequestException(
+          'Dịch vụ thanh toán hóa đơn gộp nhiều loại phòng chưa sẵn sàng.',
+        );
+      }
+      return await this.multiRoomInvoiceService.createMultiRoomCheckoutSession(
+        dto,
+        userId,
+        clientIp,
+      );
+    }
+
+    if (this.abuseGuardService) {
+      await this.abuseGuardService.assertUserNotSuspended(userId);
+    }
     if (!dto.roomId || String(dto.roomId).trim() === '') {
       throw new BadRequestException('Vui lòng chọn loại phòng cụ thể tại khách sạn trước khi thanh toán.');
     }
@@ -114,9 +152,12 @@ export class CheckoutService {
         'Thời gian trả phòng phải sau thời gian nhận phòng.',
       );
     }
-    if (dto.roomCount <= 0) {
+    const singleRoomCount = Number(dto.roomCount ?? 0);
+    if (singleRoomCount <= 0) {
       throw new BadRequestException('Số lượng phòng phải lớn hơn hoặc bằng 1.');
     }
+    dto.roomCount = singleRoomCount;
+    dto.totalGuests = Number(dto.totalGuests ?? 1);
 
     const requestHash = this.computeRequestHash(dto, userId);
 
@@ -234,6 +275,13 @@ export class CheckoutService {
     }
 
     // ========================================================
+    // 1B. CHỐNG SPAM GIỮ PHÒNG (> 4 ĐƠN CHƯA THANH TOÁN HOẶC 3 LẦN NGÂM ĐƠN HẾT GIỜ/HỦY)
+    // ========================================================
+    if (this.abuseGuardService) {
+      await this.abuseGuardService.checkAndEnforceBeforeCheckout(userId);
+    }
+
+    // ========================================================
     // 2. KIỂM TRA KHÁCH SẠN, LOẠI PHÒNG, SỨC CHỨA (NGƯỜI LỚN + TRẺ EM), DỊCH VỤ & KHUYẾN MÃI
     // ========================================================
     const room = await this.roomRepo.findOne({
@@ -291,7 +339,7 @@ export class CheckoutService {
         },
       });
       for (const camp of rawActive) {
-        if (hasCampaignEnded(camp, orderNow) || !isCampaignBookableAt(camp, orderNow)) {
+        if (hasCampaignEnded(camp, orderNow) || !isPublishedCampaignAvailableForDirectQuote(camp, orderNow)) {
           if (hasCampaignEnded(camp, orderNow)) {
             camp.status = PromotionCampaignStatus.ENDED;
             newlyEndedCampaignMap.set(String(camp.id), camp);
@@ -308,33 +356,67 @@ export class CheckoutService {
       }
     }
 
-    const serviceCatalog = new Map<string, ServiceCatalogRecord>();
-    if (
-      Array.isArray(dto.selectedServices) &&
-      dto.selectedServices.length > 0 &&
-      typeof this.dataSource.getRepository === 'function'
-    ) {
-      const roomServiceRepo = this.dataSource.getRepository(RoomService);
-      if (roomServiceRepo && typeof roomServiceRepo.find === 'function') {
-        const numericIds = [
-          ...new Set(
-            dto.selectedServices
-              .map((s) => Number(s.serviceId))
-              .filter((n) => Number.isFinite(n) && n > 0),
-          ),
-        ];
-        if (numericIds.length > 0) {
-          const rows = await roomServiceRepo.find({
-            where: { id: In(numericIds) },
-            relations: ['category'],
-          });
-          for (const row of rows) {
-            if (row.status && row.status !== 'ACTIVE') {
-              throw new BadRequestException(
-                `Dịch vụ "${row.name}" hiện đang bị khóa / ngừng phục vụ nên không thể thêm vào đơn đặt phòng mới.`,
-              );
+    const stayNightsCount = enumerateStayNights(
+      toLocalHotelDate(checkIn, 'Asia/Ho_Chi_Minh'),
+      toLocalHotelDate(checkOut, 'Asia/Ho_Chi_Minh'),
+    ).length;
+
+    const tierCatalogInfo = await loadEffectiveRoomTierCatalogFromDataSource(
+      this.dataSource as unknown as Parameters<typeof loadEffectiveRoomTierCatalogFromDataSource>[0],
+      { id: room.id, hotelId: room.hotelId },
+    );
+
+    let effectiveSelectedServices: Array<{ serviceId: string; quantity: number }> | undefined;
+    let serviceCatalog = new Map<string, ServiceCatalogRecord>();
+    let tierServiceBreakdowns: ResolvedTierServiceBreakdown[] = [];
+
+    if (tierCatalogInfo.hasTierConfiguration) {
+      const resolvedTier = resolvePreBookingTierServiceSelections({
+        hotelId: String(room.hotelId),
+        roomId: String(room.id),
+        roomName: room.name,
+        roomCount: dto.roomCount,
+        nightsCount: stayNightsCount,
+        effectiveCatalog: tierCatalogInfo.effectiveCatalog,
+        selectedServices: dto.selectedServices,
+      });
+      effectiveSelectedServices = resolvedTier.payableSelections;
+      serviceCatalog = resolvedTier.payableCatalogMap;
+      tierServiceBreakdowns = resolvedTier.tierBreakdowns;
+    } else {
+      effectiveSelectedServices = (dto.selectedServices || [])
+        .map((s) => ({
+          serviceId: s.serviceId,
+          quantity: Number(s.quantity ?? s.totalQuantity ?? 0),
+        }))
+        .filter((s) => s.quantity > 0);
+
+      if (
+        effectiveSelectedServices.length > 0 &&
+        typeof this.dataSource.getRepository === 'function'
+      ) {
+        const roomServiceRepo = this.dataSource.getRepository(RoomService);
+        if (roomServiceRepo && typeof roomServiceRepo.find === 'function') {
+          const numericIds = [
+            ...new Set(
+              effectiveSelectedServices
+                .map((s) => Number(s.serviceId))
+                .filter((n) => Number.isFinite(n) && n > 0),
+            ),
+          ];
+          if (numericIds.length > 0) {
+            const rows = await roomServiceRepo.find({
+              where: { id: In(numericIds) },
+              relations: ['category'],
+            });
+            for (const row of rows) {
+              if (row.status && row.status !== 'ACTIVE') {
+                throw new BadRequestException(
+                  `Dịch vụ "${row.name}" hiện đang bị khóa / ngừng phục vụ nên không thể thêm vào đơn đặt phòng mới.`,
+                );
+              }
+              serviceCatalog.set(String(row.id), row);
             }
-            serviceCatalog.set(String(row.id), row);
           }
         }
       }
@@ -351,7 +433,7 @@ export class CheckoutService {
       checkInAt: checkIn,
       checkOutAt: checkOut,
       activeCampaigns,
-      selectedServices: dto.selectedServices,
+      selectedServices: effectiveSelectedServices,
       serviceCatalog,
       orderCreatedAt: orderNow,
     });
@@ -527,75 +609,177 @@ export class CheckoutService {
           nights,
           subtotal: quoteCalc.roomPayableTotal.toFixed(2),
         });
-        await bookingRoomRepo.save(bookingRoom);
+        const savedBookingRoom = await bookingRoomRepo.save(bookingRoom);
 
-        // Lưu snapshot quyền lợi & dịch vụ đi kèm khách đã chọn và thanh toán gộp trong hóa đơn,
-        // đồng thời lưu snapshot các dịch vụ miễn phí đi kèm loại phòng tại thời điểm đặt để bảo toàn hóa đơn lịch sử về sau
+        // Phát sinh bộ mã vé VE001..VE00N cho đơn 1 loại phòng (VD: đặt 3 hoặc 4 phòng Standard / Deluxe)
+        await MultiRoomInvoiceService.persistTicketsForSingleLineBookingSafe(manager, {
+          booking: savedBooking,
+          bookingRoomId: savedBookingRoom?.id || null,
+          room,
+          roomCount: singleRoomCount,
+          adultsCount: capacityCheck.adultsCount,
+          childrenCount: capacityCheck.childrenCount,
+          roomBaseTotal: quoteCalc.roomBaseTotal,
+          roomDiscountTotal: quoteCalc.roomDiscountTotal,
+          servicesGrossTotal: quoteCalc.servicesGrossTotal,
+          servicesDiscountTotal: quoteCalc.servicesDiscountTotal,
+        });
+
+        // Lưu snapshot bất biến quyền lợi đã bao gồm (chung + riêng theo hạng) & dịch vụ mua thêm theo từng dòng (Mục 01.7)
         if (typeof manager.getRepository === 'function') {
           const snapshotRepo = manager.getRepository(BookingServiceSnapshot);
           if (snapshotRepo && typeof snapshotRepo.save === 'function' && typeof snapshotRepo.create === 'function') {
-            const snapshottedServiceIds = new Set<number>();
-            for (const svcLine of quoteCalc.serviceLines) {
-              const numericSvcId = Number(svcLine.serviceId);
-              snapshottedServiceIds.add(numericSvcId);
-              await snapshotRepo.save(
-                snapshotRepo.create({
-                  bookingId: Number(savedBooking.id),
-                  serviceId: numericSvcId,
-                  serviceName: svcLine.serviceName,
-                  serviceType: (svcLine.serviceType as ServiceType) || ServiceType.ADD_ON,
-                  categoryName: svcLine.categoryName,
-                  unit: svcLine.unit,
-                  basePrice: svcLine.baseUnitPrice,
-                  isComplimentary: svcLine.isComplimentary,
-                  quotaIncluded: svcLine.quantity,
-                  quotaUsed: 0,
-                  quotaPerNight: null,
-                  status: 'ACTIVE',
-                  note:
-                    svcLine.discountAmount > 0
-                      ? `Đã gộp trong hóa đơn đặt phòng: ${svcLine.quantity} ${svcLine.unit} (Tạm tính ${svcLine.grossTotal.toLocaleString('vi-VN')}đ, giảm KM ${svcLine.appliedCampaignCode || ''}: -${svcLine.discountAmount.toLocaleString('vi-VN')}đ, thực thu ${svcLine.netTotal.toLocaleString('vi-VN')}đ)`
-                      : `Đã gộp trong hóa đơn đặt phòng: ${svcLine.quantity} ${svcLine.unit} (${svcLine.netTotal.toLocaleString('vi-VN')}đ)`,
-                }),
+            if (tierCatalogInfo.hasTierConfiguration && tierServiceBreakdowns.length > 0) {
+              const serviceLineById = new Map(
+                quoteCalc.serviceLines.map((l) => [String(l.serviceId), l]),
               );
-            }
 
-            if (typeof manager.query === 'function') {
-              const complimentaryRows = await manager
-                .query(
-                  `SELECT rs.id AS serviceId, rs.name AS serviceName, rs.unit AS unit, sc.name AS categoryName
-                   FROM room_service_assignments rsa
-                   INNER JOIN room_services rs ON rs.id = rsa.service_id
-                   LEFT JOIN service_categories sc ON sc.id = rs.category_id
-                   WHERE rsa.room_id = ?
-                     AND rs.status = 'ACTIVE'
-                     AND (rsa.is_complimentary = 1 OR (rs.is_complimentary = 1 AND rs.base_price = 0))`,
-                  [room.id],
-                )
-                .catch(() => []);
+              for (const b of tierServiceBreakdowns) {
+                const quotedLine = serviceLineById.get(b.serviceId);
+                const paidQty = quotedLine ? quotedLine.quantity : b.payableExtraUnits;
+                const unitPrice = quotedLine
+                  ? quotedLine.baseUnitPrice
+                  : (b.effectiveUnitPrice ?? 0);
+                const discountAmt = quotedLine ? quotedLine.discountAmount : 0;
+                const netTotal = quotedLine ? quotedLine.netTotal : 0;
+                const mappedType =
+                  b.offerMode === 'PAID_ADDON'
+                    ? ServiceType.ADD_ON
+                    : b.offerMode === 'INCLUDED_QUOTA'
+                      ? ServiceType.QUOTA
+                      : ServiceType.INCLUDED;
 
-              if (Array.isArray(complimentaryRows)) {
-                for (const comp of complimentaryRows) {
-                  const compSvcId = Number(comp.serviceId);
-                  if (!compSvcId || snapshottedServiceIds.has(compSvcId)) continue;
-                  snapshottedServiceIds.add(compSvcId);
-                  await snapshotRepo.save(
-                    snapshotRepo.create({
-                      bookingId: Number(savedBooking.id),
-                      serviceId: compSvcId,
-                      serviceName: String(comp.serviceName || 'Dịch vụ miễn phí đi kèm'),
-                      serviceType: ServiceType.INCLUDED,
-                      categoryName: comp.categoryName ? String(comp.categoryName) : null,
-                      unit: String(comp.unit || 'lần'),
-                      basePrice: 0,
-                      isComplimentary: true,
-                      quotaIncluded: 1,
-                      quotaUsed: 0,
-                      quotaPerNight: null,
-                      status: 'ACTIVE',
-                      note: 'Dịch vụ miễn phí đi kèm hạng phòng tại thời điểm đặt phòng',
-                    }),
+                const noteParts: string[] = [];
+                if (b.offerMode === 'GLOBAL_INCLUDED') {
+                  noteParts.push('Miễn phí chung toàn khách sạn đã bao gồm trong giá phòng');
+                } else if (b.offerMode === 'INCLUDED_ALL') {
+                  noteParts.push('Đặc quyền miễn phí riêng theo hạng phòng');
+                } else if (b.offerMode === 'INCLUDED_QUOTA') {
+                  noteParts.push(
+                    `Đã gồm miễn phí ${b.includedUnitsTotal} ${b.unit} (${b.includedPerRoomPerCycle} ${b.unit}/phòng/${
+                      b.quotaCycle === 'PER_NIGHT' ? 'đêm' : 'kỳ ở'
+                    })`,
                   );
+                }
+                if (paidQty > 0) {
+                  noteParts.push(
+                    discountAmt > 0
+                      ? `Mua thêm ${paidQty} ${b.unit} × ${unitPrice.toLocaleString('vi-VN')}đ (Giảm KM ${
+                          quotedLine?.appliedCampaignCode || ''
+                        }: -${discountAmt.toLocaleString('vi-VN')}đ, thực thu ${netTotal.toLocaleString('vi-VN')}đ)`
+                      : `Mua thêm ${paidQty} ${b.unit} × ${unitPrice.toLocaleString('vi-VN')}đ (Thực thu ${netTotal.toLocaleString('vi-VN')}đ)`,
+                  );
+                }
+
+                await snapshotRepo.save(
+                  snapshotRepo.create({
+                    bookingId: Number(savedBooking.id),
+                    serviceId: Number(b.serviceId),
+                    serviceName: b.serviceName,
+                    serviceType: mappedType,
+                    categoryName: b.categoryName || 'Dịch vụ phòng',
+                    unit: b.unit,
+                    basePrice: unitPrice,
+                    unitPrice,
+                    quantity: paidQty,
+                    discountAmount: discountAmt,
+                    totalAmount: netTotal,
+                    isComplimentary: paidQty === 0,
+                    offerMode: b.offerMode,
+                    benefitSource: b.benefitSource,
+                    quotaCycle: b.quotaCycle,
+                    quotaIncluded: b.includedUnitsTotal,
+                    quotaUsed: 0,
+                    quotaPerNight:
+                      b.quotaCycle === 'PER_NIGHT' ? b.includedPerRoomPerCycle : null,
+                    appliedCampaignId: quotedLine?.appliedCampaignId ?? null,
+                    appliedCampaignVersion: quotedLine?.appliedCampaignVersion ?? null,
+                    assignmentVersion: b.version,
+                    status: 'ACTIVE',
+                    note: noteParts.join(' · ') || null,
+                  }),
+                );
+              }
+            } else {
+              const snapshottedServiceIds = new Set<number>();
+              for (const svcLine of quoteCalc.serviceLines) {
+                const numericSvcId = Number(svcLine.serviceId);
+                snapshottedServiceIds.add(numericSvcId);
+                await snapshotRepo.save(
+                  snapshotRepo.create({
+                    bookingId: Number(savedBooking.id),
+                    serviceId: numericSvcId,
+                    serviceName: svcLine.serviceName,
+                    serviceType: (svcLine.serviceType as ServiceType) || ServiceType.ADD_ON,
+                    categoryName: svcLine.categoryName || 'Dịch vụ phòng',
+                    unit: svcLine.unit,
+                    basePrice: svcLine.baseUnitPrice,
+                    unitPrice: svcLine.baseUnitPrice,
+                    quantity: svcLine.quantity,
+                    discountAmount: svcLine.discountAmount,
+                    totalAmount: svcLine.netTotal,
+                    isComplimentary: svcLine.isComplimentary,
+                    offerMode: svcLine.isComplimentary ? 'INCLUDED_ALL' : 'PAID_ADDON',
+                    benefitSource: 'ROOM_TIER',
+                    quotaIncluded: svcLine.isComplimentary ? svcLine.quantity : 0,
+                    quotaUsed: 0,
+                    quotaPerNight: null,
+                    appliedCampaignId: svcLine.appliedCampaignId,
+                    appliedCampaignVersion: svcLine.appliedCampaignVersion,
+                    assignmentVersion: 1,
+                    status: 'ACTIVE',
+                    note:
+                      svcLine.discountAmount > 0
+                        ? `Đã gộp trong hóa đơn đặt phòng: ${svcLine.quantity} ${svcLine.unit} (Tạm tính ${svcLine.grossTotal.toLocaleString('vi-VN')}đ, giảm KM ${svcLine.appliedCampaignCode || ''}: -${svcLine.discountAmount.toLocaleString('vi-VN')}đ, thực thu ${svcLine.netTotal.toLocaleString('vi-VN')}đ)`
+                        : `Đã gộp trong hóa đơn đặt phòng: ${svcLine.quantity} ${svcLine.unit} (${svcLine.netTotal.toLocaleString('vi-VN')}đ)`,
+                  }),
+                );
+              }
+
+              if (typeof manager.query === 'function') {
+                const complimentaryRows = await manager
+                  .query(
+                    `SELECT rs.id AS serviceId, rs.name AS serviceName, rs.unit AS unit, sc.name AS categoryName
+                     FROM room_service_assignments rsa
+                     INNER JOIN room_services rs ON rs.id = rsa.service_id
+                     LEFT JOIN service_categories sc ON sc.id = rs.category_id
+                     WHERE rsa.room_id = ?
+                       AND rs.status = 'ACTIVE'
+                       AND (rsa.is_complimentary = 1 OR (rs.is_complimentary = 1 AND rs.base_price = 0))`,
+                    [room.id],
+                  )
+                  .catch(() => []);
+
+                if (Array.isArray(complimentaryRows)) {
+                  for (const comp of complimentaryRows) {
+                    const compSvcId = Number(comp.serviceId);
+                    if (!compSvcId || snapshottedServiceIds.has(compSvcId)) continue;
+                    snapshottedServiceIds.add(compSvcId);
+                    await snapshotRepo.save(
+                      snapshotRepo.create({
+                        bookingId: Number(savedBooking.id),
+                        serviceId: compSvcId,
+                        serviceName: String(comp.serviceName || 'Dịch vụ miễn phí đi kèm'),
+                        serviceType: ServiceType.INCLUDED,
+                        categoryName: comp.categoryName ? String(comp.categoryName) : 'Dịch vụ phòng',
+                        unit: String(comp.unit || 'lần'),
+                        basePrice: 0,
+                        unitPrice: 0,
+                        quantity: 0,
+                        discountAmount: 0,
+                        totalAmount: 0,
+                        isComplimentary: true,
+                        offerMode: 'INCLUDED_ALL',
+                        benefitSource: 'ROOM_TIER',
+                        quotaIncluded: 1,
+                        quotaUsed: 0,
+                        quotaPerNight: null,
+                        assignmentVersion: 1,
+                        status: 'ACTIVE',
+                        note: 'Dịch vụ miễn phí đi kèm hạng phòng tại thời điểm đặt phòng',
+                      }),
+                    );
+                  }
                 }
               }
             }
@@ -616,7 +800,7 @@ export class CheckoutService {
               if (
                 !lockedCamp ||
                 lockedCamp.status !== PromotionCampaignStatus.ACTIVE ||
-                !isCampaignBookableAt(lockedCamp, txNow)
+                !isPublishedCampaignAvailableForDirectQuote(lockedCamp, txNow)
               ) {
                 void notifyNextJsPromotionRevalidate(String(room.hotelId), 'PROMOTION_JUST_ENDED');
                 throw new ConflictException(
@@ -653,7 +837,7 @@ export class CheckoutService {
                 bookingId: savedBooking.id,
                 userId,
                 roomId: String(room.id),
-                roomQuantity: dto.roomCount,
+                roomQuantity: singleRoomCount,
                 totalGuests: capacityCheck.totalGuests,
                 checkInLocalDate: quoteCalc.checkInLocalDate,
                 checkOutLocalDate: quoteCalc.checkOutLocalDate,
@@ -691,7 +875,7 @@ export class CheckoutService {
           {
             bookingId: savedBooking.id,
             roomId: room.id,
-            quantity: dto.roomCount,
+            quantity: singleRoomCount,
             checkInAt: checkIn,
             checkOutAt: checkOut,
             holdMinutes: 20,

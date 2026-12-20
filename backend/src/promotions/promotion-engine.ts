@@ -8,6 +8,12 @@ import {
   PromotionDiscountType,
   PromotionTargetScope,
 } from './entities/promotion-campaign.entity';
+import {
+  doesDirectDiscountMatchRoomNight,
+  doesDirectDiscountMatchServiceLine,
+  isPaymentMomentInsideCampaignWindow,
+  isPublishedCampaignAvailableForDirectQuote,
+} from './pre-payment-direct-discount-policy';
 
 export function toLocalHotelDate(input: Date | string, timeZone = 'Asia/Ho_Chi_Minh'): string {
   if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.trim())) {
@@ -384,10 +390,14 @@ export function computeNightlyQuote(params: {
   const eligibleCampaigns = params.activeCampaigns.filter((c) => {
     if (String(c.hotelId) !== String(params.hotelId)) return false;
     if (c.status !== 'ACTIVE') return false;
-    if (orderMoment && !Number.isNaN(orderMoment.getTime()) && !isCampaignBookableAt(c, orderMoment)) {
+    if (
+      orderMoment &&
+      !Number.isNaN(orderMoment.getTime()) &&
+      !isPublishedCampaignAvailableForDirectQuote(c, orderMoment)
+    ) {
       return false;
     }
-    if (!orderMoment && c.bookableEndAt && !isCampaignBookableAt(c, new Date())) {
+    if (!orderMoment && c.bookableEndAt && !isPublishedCampaignAvailableForDirectQuote(c, new Date())) {
       return false;
     }
     if (params.forExistingBooking && !c.existingBookingsEligible) return false;
@@ -420,7 +430,15 @@ export function computeNightlyQuote(params: {
     let bestDiscount = 0;
 
     for (const c of eligibleCampaigns) {
-      if (!(nightDate >= c.stayStartDate && nightDate < c.stayEndExclusiveDate)) continue;
+      if (
+        !doesDirectDiscountMatchRoomNight({
+          campaign: c,
+          nightDate,
+          orderMoment: params.forExistingBooking ? null : orderMoment,
+        })
+      ) {
+        continue;
+      }
       const perRoomDisc = computeSingleRoomNightDiscount(baseRate, c);
       let nightDisc = perRoomDisc * qty;
 
@@ -472,13 +490,14 @@ export function computeNightlyQuote(params: {
     });
   }
 
-  // PP-P1-06 / B40 / PIT-17: Include quota-only package campaigns that match the stay window even when monetary discount is 0
+  // PP-P1-06 / B40 / PIT-17: Include quota-only package campaigns that match the stay or payment window even when monetary discount is 0
   for (const c of eligibleCampaigns) {
     const hasQuotas = (c.packageConfig?.includedQuotas || []).some((q) => Number(q.quantity || 0) > 0);
     if (
       hasQuotas &&
       !lineCampaignTotals.has(String(c.id)) &&
-      nights.some((nd) => nd >= c.stayStartDate && nd < c.stayEndExclusiveDate)
+      (nights.some((nd) => nd >= c.stayStartDate && nd < c.stayEndExclusiveDate) ||
+        (!params.forExistingBooking && isPaymentMomentInsideCampaignWindow(c, orderMoment)))
     ) {
       lineCampaignTotals.set(String(c.id), 0);
     }
@@ -545,6 +564,8 @@ export function computeServiceItemPricing(params: {
   hotelTimezone?: string;
   activeCampaigns: PromotionCampaign[];
   orderCreatedAt?: Date | string;
+  stayNights?: string[];
+  isPreBookingInvoice?: boolean;
 }) {
   const tz = params.hotelTimezone || 'Asia/Ho_Chi_Minh';
   const usageDate = toLocalHotelDate(params.usageAt, tz);
@@ -561,6 +582,14 @@ export function computeServiceItemPricing(params: {
 
   const qty = Math.max(1, Number(params.quantity || 1));
   const baseUnit = Math.max(0, Math.round(Number(params.baseUnitPrice || 0)));
+  if (baseUnit <= 0) {
+    return {
+      grossTotal: 0,
+      discountAmount: 0,
+      netTotal: 0,
+      appliedCampaign: null,
+    };
+  }
   const grossTotal = baseUnit * qty;
   const orderMoment = params.orderCreatedAt ? new Date(params.orderCreatedAt) : null;
 
@@ -570,20 +599,42 @@ export function computeServiceItemPricing(params: {
   for (const c of params.activeCampaigns) {
     if (String(c.hotelId) !== String(params.hotelId) || c.status !== 'ACTIVE') continue;
     if (!affectsServiceCharge(c)) continue;
-    if (orderMoment && !Number.isNaN(orderMoment.getTime()) && !isCampaignBookableAt(c, orderMoment)) {
+    if (
+      orderMoment &&
+      !Number.isNaN(orderMoment.getTime()) &&
+      !isPublishedCampaignAvailableForDirectQuote(c, orderMoment)
+    ) {
       continue;
     }
-    if (!orderMoment && c.bookableEndAt && !isCampaignBookableAt(c, new Date())) {
+    if (
+      !orderMoment &&
+      c.bookableEndAt &&
+      !Number.isNaN(dt.getTime()) &&
+      !isPublishedCampaignAvailableForDirectQuote(c, dt)
+    ) {
       continue;
     }
-    if (!(usageDate >= c.stayStartDate && usageDate < c.stayEndExclusiveDate)) continue;
+    if (
+      !doesDirectDiscountMatchServiceLine({
+        campaign: c,
+        usageDate,
+        usageDecimalHour,
+        orderMoment,
+        stayNights: params.stayNights,
+        isPreBookingInvoice: params.isPreBookingInvoice,
+      })
+    ) {
+      continue;
+    }
     // Bất kỳ loại dịch vụ nào đang được giảm giá thì mọi phòng trong khách sạn có cộng thêm dịch vụ này đều được tính giảm giá
     const sTargets = effectiveServiceTargets(c);
     if (!sTargets.all && !sTargets.ids.has(String(params.serviceId))) continue;
 
-    const startH = c.serviceStartHour ?? 0;
-    const endH = c.serviceEndHour ?? 24;
-    if (!(usageDecimalHour >= startH && usageDecimalHour < endH)) continue;
+    if (!params.isPreBookingInvoice) {
+      const startH = c.serviceStartHour ?? 0;
+      const endH = c.serviceEndHour ?? 24;
+      if (!(usageDecimalHour >= startH && usageDecimalHour < endH)) continue;
+    }
     if (Number(c.minOrderAmount || 0) > 0 && grossTotal < Number(c.minOrderAmount || 0)) continue;
     if (!hasRemainingCampaignBudget(c, 1)) continue;
 
@@ -861,6 +912,8 @@ export function computeBundledInvoiceQuote(params: {
       hotelTimezone: params.hotelTimezone,
       activeCampaigns: params.activeCampaigns,
       orderCreatedAt: params.orderCreatedAt,
+      stayNights: roomQuote.nightlyLines.map((l) => l.nightDate),
+      isPreBookingInvoice: true,
     });
 
     if (priced.appliedCampaign && priced.discountAmount > 0) {

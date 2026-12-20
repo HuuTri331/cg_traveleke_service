@@ -59,6 +59,9 @@ export class RoomService {
   @Column({ name: 'is_complimentary', type: 'tinyint', default: 0 })
   isComplimentary: boolean;
 
+  @Column({ name: 'is_global_complimentary', type: 'tinyint', default: 0 })
+  isGlobalComplimentary?: boolean;
+
   // ============================================================
   // PHÂN LOẠI DỊCH VỤ (theo tài liệu nghiệp vụ)
   // INCLUDED = bao gồm trong giá

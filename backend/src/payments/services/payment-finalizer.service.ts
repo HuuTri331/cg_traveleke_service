@@ -8,6 +8,7 @@ import { Booking, BookingStatus } from '../../bookings/entities/booking.entity';
 import { BookingStatusLog } from '../../bookings/entities/booking-status-log.entity';
 import { InventoryService } from '../../inventory/inventory.service';
 import { OutboxService } from '../../outbox/outbox.service';
+import { MultiRoomInvoiceService } from './multi-room-invoice.service';
 
 @Injectable()
 export class PaymentFinalizerService {
@@ -274,6 +275,12 @@ export class PaymentFinalizerService {
     const oldStatus = targetBooking.status;
     targetBooking.status = BookingStatus.PENDING;
     await bookingRepo.save(targetBooking);
+
+    // Kích hoạt chính thức toàn bộ bộ mã vé VE001..VE00N thuộc hóa đơn này (PAYMENT_PENDING -> ISSUED_PENDING_CHECKIN)
+    await MultiRoomInvoiceService.activateOrderTicketsOnPaymentPaidSafe(
+      targetBooking.id,
+      manager,
+    );
 
     // Ghi nhật ký trạng thái
     await manager.getRepository(BookingStatusLog).save(

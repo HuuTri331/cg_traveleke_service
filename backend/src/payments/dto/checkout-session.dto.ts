@@ -10,6 +10,7 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 
@@ -18,17 +19,79 @@ export class CheckoutSelectedServiceDto {
   @IsNotEmpty()
   serviceId!: string;
 
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
   @Max(50)
-  quantity!: number;
+  quantity?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(200)
+  totalQuantity?: number;
+
+  @IsOptional()
+  @IsArray()
+  @Type(() => Number)
+  @IsInt({ each: true })
+  @Min(0, { each: true })
+  @Max(50, { each: true })
+  roomQuantities?: number[];
 }
 
-export class CheckoutSessionDto {
+export class CheckoutRoomLineItemDto {
+  @IsOptional()
+  @IsString()
+  clientItemId?: string;
+
   @IsString()
   @IsNotEmpty()
   roomId!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(20)
+  roomCount!: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  adultsCount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  childrenCount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  totalGuests?: number;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  guestNames?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CheckoutSelectedServiceDto)
+  selectedServices?: CheckoutSelectedServiceDto[];
+}
+
+export class CheckoutSessionDto {
+  @ValidateIf((o: CheckoutSessionDto) => !Array.isArray(o.items) || o.items.length === 0)
+  @IsString()
+  @IsNotEmpty()
+  roomId?: string;
 
   @IsOptional()
   @IsString()
@@ -40,15 +103,23 @@ export class CheckoutSessionDto {
   @IsDateString()
   checkOutAt!: string;
 
+  @ValidateIf((o: CheckoutSessionDto) => !Array.isArray(o.items) || o.items.length === 0)
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  roomCount!: number;
+  roomCount?: number;
 
+  @ValidateIf((o: CheckoutSessionDto) => !Array.isArray(o.items) || o.items.length === 0)
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  totalGuests!: number;
+  totalGuests?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CheckoutRoomLineItemDto)
+  items?: CheckoutRoomLineItemDto[];
 
   @IsOptional()
   @Type(() => Number)

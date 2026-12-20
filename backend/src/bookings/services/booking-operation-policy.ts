@@ -3,6 +3,10 @@ import { EntityManager } from 'typeorm';
 import { coverageAllows, findCoverage } from '../../booking-coverage/coverage-policy';
 import { Booking } from '../entities/booking.entity';
 import { BookingHold, BookingHoldStatus } from '../../inventory/entities/booking-hold.entity';
+import {
+  BookingHoldItem,
+  BookingHoldItemStatus,
+} from '../../inventory/entities/booking-hold-item.entity';
 import { BookingRoom } from '../entities/booking-room.entity';
 import { PaymentTransaction, PaymentTransactionStatus } from '../../payments/entities/payment-transaction.entity';
 
@@ -20,11 +24,61 @@ export async function assertCommittedEntitlement(em: EntityManager, booking: Boo
   const rooms = await em.getRepository(BookingRoom).find({ where: { bookingId: booking.id } });
   // Current schema has one hold per booking: mixed-room legacy data requires explicit repair.
   const quantity = rooms.reduce((sum, r) => sum + Number(r.quantity), 0);
-  if (!hold || hold.status !== BookingHoldStatus.COMMITTED || !rooms.length ||
-      rooms.some((r) => String(r.roomId) !== String(hold.roomId)) ||
-      Number(hold.quantity) !== quantity || quantity !== Number(booking.requestedRoomCount) ||
-      new Date(hold.checkInAt).getTime() !== new Date(booking.checkInAt).getTime() ||
-      new Date(hold.checkOutAt).getTime() !== new Date(booking.checkOutAt).getTime()) {
+  const hasMixedRoomTiers = rooms.some((r) => String(r.roomId) !== String(hold?.roomId));
+
+  let multiTierHoldItemsValid = false;
+  if (
+    hold &&
+    hold.status === BookingHoldStatus.COMMITTED &&
+    rooms.length > 0 &&
+    hasMixedRoomTiers &&
+    typeof em.getRepository === 'function'
+  ) {
+    try {
+      const holdItemRepo = em.getRepository(BookingHoldItem);
+      if (holdItemRepo && typeof holdItemRepo.find === 'function') {
+        const holdItems = await holdItemRepo.find({ where: { bookingId: String(booking.id) } });
+        if (
+          Array.isArray(holdItems) &&
+          holdItems.length > 0 &&
+          holdItems.every((hi) => hi.status === BookingHoldItemStatus.COMMITTED)
+        ) {
+          const neededByType = new Map<string, number>();
+          for (const br of rooms) {
+            neededByType.set(
+              String(br.roomId),
+              (neededByType.get(String(br.roomId)) || 0) + Number(br.quantity || 0),
+            );
+          }
+          const committedByType = new Map<string, number>();
+          for (const hi of holdItems) {
+            committedByType.set(
+              String(hi.roomTypeId),
+              (committedByType.get(String(hi.roomTypeId)) || 0) + Number(hi.quantity || 0),
+            );
+          }
+          multiTierHoldItemsValid =
+            neededByType.size === committedByType.size &&
+            [...neededByType.entries()].every(
+              ([rtId, reqQty]) => committedByType.get(rtId) === reqQty,
+            );
+        }
+      }
+    } catch {
+      multiTierHoldItemsValid = false;
+    }
+  }
+
+  if (
+    !hold ||
+    hold.status !== BookingHoldStatus.COMMITTED ||
+    !rooms.length ||
+    (hasMixedRoomTiers && !multiTierHoldItemsValid) ||
+    Number(hold.quantity) !== quantity ||
+    quantity !== Number(booking.requestedRoomCount) ||
+    new Date(hold.checkInAt).getTime() !== new Date(booking.checkInAt).getTime() ||
+    new Date(hold.checkOutAt).getTime() !== new Date(booking.checkOutAt).getTime()
+  ) {
     throw new ConflictException('Booking chưa có quyền phòng COMMITTED khớp số lượng và kỳ lưu trú. Cần đối soát.');
   }
   if (!booking.bookingSource || booking.bookingSource === 'WEBSITE') {

@@ -3,6 +3,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Optional,
   Param,
   Patch,
   Post,
@@ -14,6 +15,13 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { PromotionsService } from './promotions.service';
+import { InStayPromotionBalanceCompensationService } from './in-stay-benefit-compensation.service';
+import { PostPaymentRewardSettlementService } from './post-payment-reward-settlement.service';
+import { InStayServiceOrderInvoiceService } from './in-stay-service-order-invoice.service';
+import type {
+  CreateInStayServiceInvoiceInput,
+  InStayServiceInvoicePreviewInput,
+} from './in-stay-service-order-invoice.service';
 import {
   AcceptConsentDto,
   CalculateQuoteDto,
@@ -28,7 +36,237 @@ import {
 @Controller(['promotions', 'pricing-promotions'])
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class PromotionsController {
-  constructor(private readonly promotionsService: PromotionsService) {}
+  constructor(
+    private readonly promotionsService: PromotionsService,
+    @Optional()
+    private readonly inStayCompensationService?: InStayPromotionBalanceCompensationService,
+    @Optional()
+    private readonly postPaymentRewardService?: PostPaymentRewardSettlementService,
+    @Optional()
+    private readonly inStayServiceInvoiceService?: InStayServiceOrderInvoiceService,
+  ) {}
+
+  @Get('customer/my-balance')
+  @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
+  async getCustomerPromotionBalance(
+    @CurrentUser() user: { id: string; role: string },
+    @Query('userId') targetUserId?: string,
+  ) {
+    const effectiveUserId =
+      targetUserId && user.role === 'ADMIN' ? String(targetUserId) : String(user.id);
+    if (!this.inStayCompensationService) {
+      return {
+        userId: effectiveUserId,
+        currency: 'VND',
+        totalAvailableBalance: 0,
+        totalInStayCompensatedGranted: 0,
+        totalInStayCompensatedAvailable: 0,
+        totalRedeemedAmount: 0,
+        totalRefundedAmount: 0,
+        activeAccountsCount: 0,
+        accounts: [],
+      };
+    }
+    return await this.inStayCompensationService.getCustomerPromotionBalance(
+      effectiveUserId,
+    );
+  }
+
+  @Post('booking/:bookingId/compensate-in-stay')
+  @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
+  async compensateInStayBooking(
+    @Param('bookingId') bookingId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.inStayCompensationService) {
+      const granted = await this.promotionsService.evaluateExistingBookingBenefits(
+        bookingId,
+        user,
+      );
+      return {
+        bookingId,
+        eligible: true,
+        totalCompensatedAmount: granted.reduce(
+          (s, a) => s + Number(a.grantedAmount || 0),
+          0,
+        ),
+        grantedAccounts: granted,
+        items: [],
+      };
+    }
+    return await this.inStayCompensationService.compensateInStayBooking(bookingId, user);
+  }
+
+  @Post('hotels/:hotelId/compensate-in-stay')
+  @Roles('ADMIN', 'EMPLOYEE')
+  async compensateInStayHotelBookings(
+    @Param('hotelId') hotelId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.inStayCompensationService) {
+      return await this.promotionsService.evaluateExistingBookingsForHotel(hotelId, user);
+    }
+    return await this.inStayCompensationService.compensateInStayBookingsForHotel(
+      hotelId,
+      user,
+    );
+  }
+
+  @Get('booking/:bookingId/post-payment-support')
+  @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
+  async getBookingPostPaymentSupportPreview(
+    @Param('bookingId') bookingId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.inStayCompensationService) {
+      throw new ForbiddenException('Dịch vụ tính bù ưu đãi hậu thanh toán chưa được khởi tạo.');
+    }
+    return await this.inStayCompensationService.previewPostPaymentSupportForBooking(
+      bookingId,
+      user,
+    );
+  }
+
+  @Get('campaigns/:id/post-payment-support')
+  @Roles('ADMIN', 'EMPLOYEE')
+  async getCampaignPostPaymentSupportPreview(
+    @Param('id') campaignId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.inStayCompensationService) {
+      throw new ForbiddenException('Dịch vụ tính bù ưu đãi hậu thanh toán chưa được khởi tạo.');
+    }
+    return await this.inStayCompensationService.previewPostPaymentSupportForCampaign(
+      campaignId,
+      user,
+    );
+  }
+
+  @Get('post-payment-rewards/candidates')
+  @Roles('ADMIN', 'EMPLOYEE')
+  async listPostPaymentRewardCandidates(
+    @CurrentUser() user: { id: string; role: string },
+    @Query('hotelId') hotelId?: string,
+  ) {
+    if (!this.postPaymentRewardService) {
+      throw new ForbiddenException('Dịch vụ xét bù trừ phần thưởng khuyến mãi chưa được khởi tạo.');
+    }
+    return await this.postPaymentRewardService.listEligiblePostPaymentRewardBookings(
+      user,
+      hotelId,
+    );
+  }
+
+  @Get('hotels/:hotelId/post-payment-rewards')
+  @Roles('ADMIN', 'EMPLOYEE')
+  async listHotelPostPaymentRewardCandidates(
+    @Param('hotelId') hotelId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.postPaymentRewardService) {
+      throw new ForbiddenException('Dịch vụ xét bù trừ phần thưởng khuyến mãi chưa được khởi tạo.');
+    }
+    return await this.postPaymentRewardService.listEligiblePostPaymentRewardBookings(
+      user,
+      hotelId,
+    );
+  }
+
+  @Get('booking/:bookingId/post-payment-reward')
+  @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
+  async inspectBookingPostPaymentReward(
+    @Param('bookingId') bookingId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.postPaymentRewardService) {
+      throw new ForbiddenException('Dịch vụ xét bù trừ phần thưởng khuyến mãi chưa được khởi tạo.');
+    }
+    return await this.postPaymentRewardService.inspectBookingPostPaymentReward(
+      bookingId,
+      user,
+    );
+  }
+
+  @Post('booking/:bookingId/settle-post-payment-reward')
+  @Roles('ADMIN', 'EMPLOYEE')
+  async settleBookingPostPaymentReward(
+    @Param('bookingId') bookingId: string,
+    @CurrentUser() user: { id: string; role: string },
+    @Body('note') note?: string,
+  ) {
+    if (!this.postPaymentRewardService) {
+      throw new ForbiddenException('Dịch vụ xét bù trừ phần thưởng khuyến mãi chưa được khởi tạo.');
+    }
+    return await this.postPaymentRewardService.settleBookingPostPaymentReward(
+      bookingId,
+      user,
+      note,
+    );
+  }
+
+  @Post('hotels/:hotelId/settle-post-payment-rewards')
+  @Roles('ADMIN', 'EMPLOYEE')
+  async settleHotelPostPaymentRewards(
+    @Param('hotelId') hotelId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.postPaymentRewardService) {
+      throw new ForbiddenException('Dịch vụ xét bù trừ phần thưởng khuyến mãi chưa được khởi tạo.');
+    }
+    return await this.postPaymentRewardService.settleHotelPostPaymentRewards(
+      hotelId,
+      user,
+    );
+  }
+
+  @Get('booking/:bookingId/in-stay-service-catalog')
+  @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
+  async getInStayPurchasableServices(
+    @Param('bookingId') bookingId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.inStayServiceInvoiceService) {
+      throw new ForbiddenException('Dịch vụ mua thêm dịch vụ lưu trú chưa được khởi tạo.');
+    }
+    return await this.inStayServiceInvoiceService.getAvailableServicesForInStayOrder(
+      bookingId,
+      user,
+    );
+  }
+
+  @Post('booking/:bookingId/in-stay-service-invoices/preview')
+  @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
+  async previewInStayServiceInvoice(
+    @Param('bookingId') bookingId: string,
+    @Body() body: InStayServiceInvoicePreviewInput,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.inStayServiceInvoiceService) {
+      throw new ForbiddenException('Dịch vụ mua thêm dịch vụ lưu trú chưa được khởi tạo.');
+    }
+    return await this.inStayServiceInvoiceService.previewInStayServiceInvoice(
+      bookingId,
+      body,
+      user,
+    );
+  }
+
+  @Post('booking/:bookingId/in-stay-service-invoices')
+  @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
+  async createAndPayInStayServiceInvoice(
+    @Param('bookingId') bookingId: string,
+    @Body() body: CreateInStayServiceInvoiceInput,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    if (!this.inStayServiceInvoiceService) {
+      throw new ForbiddenException('Dịch vụ mua thêm dịch vụ lưu trú chưa được khởi tạo.');
+    }
+    return await this.inStayServiceInvoiceService.createAndPayInStayServiceInvoice(
+      bookingId,
+      body,
+      user,
+    );
+  }
 
   @Get('hotels/:hotelId/active')
   @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')

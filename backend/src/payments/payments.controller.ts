@@ -6,9 +6,10 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import {
   IsNotEmpty,
   IsNumber,
@@ -19,6 +20,7 @@ import {
 } from 'class-validator';
 import { PaymentsService } from './payments.service';
 import { CheckoutSessionDto } from './dto/checkout-session.dto';
+import { ACCOUNT_SUSPENDED_UNPAID_SPAM_CODE } from './services/booking-abuse-guard.service';
 
 export class RequestPaymentRefundDto {
   @IsNumber()
@@ -40,26 +42,42 @@ import { Roles } from '../auth/decorators/roles.decorator';
 export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService) {}
 
+  private clearCustomerCookiesIfSuspended(err: unknown, res?: Response) {
+    const respPayload = (err as { getResponse?: () => any })?.getResponse?.();
+    if (res && respPayload && respPayload.code === ACCOUNT_SUSPENDED_UNPAID_SPAM_CODE) {
+      for (const p of ['/api/auth', '/']) {
+        res.clearCookie?.('traveleke_customer_refresh_token', { path: p });
+        res.clearCookie?.('traveleke_refresh_token', { path: p });
+      }
+    }
+  }
+
   /**
    * Khởi tạo checkout session & lấy URL thanh toán VNPay
    * POST /payments/checkout-sessions
    */
   @Post('checkout-sessions')
   @UseGuards(JwtAuthGuard)
-  createCheckoutSession(
+  async createCheckoutSession(
     @Body() dto: CheckoutSessionDto,
     @CurrentUser() user: User,
     @Req() req: Request,
+    @Res({ passthrough: true }) res?: Response,
   ) {
     const ip =
       (req.headers['x-forwarded-for'] as string) ||
       req.socket.remoteAddress ||
       '127.0.0.1';
-    return this.paymentsService.createCheckoutSession(
-      dto,
-      user.id,
-      ip.split(',')[0].trim(),
-    );
+    try {
+      return await this.paymentsService.createCheckoutSession(
+        dto,
+        user.id,
+        ip.split(',')[0].trim(),
+      );
+    } catch (err) {
+      this.clearCustomerCookiesIfSuspended(err, res);
+      throw err;
+    }
   }
 
   /**
@@ -77,11 +95,17 @@ export class PaymentsController {
    */
   @Get('status/:bookingId')
   @UseGuards(JwtAuthGuard)
-  getPaymentStatus(
+  async getPaymentStatus(
     @Param('bookingId') bookingId: string,
     @CurrentUser() user: User,
+    @Res({ passthrough: true }) res?: Response,
   ) {
-    return this.paymentsService.getPaymentStatus(bookingId, user.id);
+    try {
+      return await this.paymentsService.getPaymentStatus(bookingId, user.id);
+    } catch (err) {
+      this.clearCustomerCookiesIfSuspended(err, res);
+      throw err;
+    }
   }
 
   /**
@@ -103,20 +127,26 @@ export class PaymentsController {
    */
   @Post(':bookingId/attempts')
   @UseGuards(JwtAuthGuard)
-  retryPayment(
+  async retryPayment(
     @Param('bookingId') bookingId: string,
     @CurrentUser() user: User,
     @Req() req: Request,
+    @Res({ passthrough: true }) res?: Response,
   ) {
     const ip =
       (req.headers['x-forwarded-for'] as string) ||
       req.socket.remoteAddress ||
       '127.0.0.1';
-    return this.paymentsService.retryPayment(
-      bookingId,
-      user.id,
-      ip.split(',')[0].trim(),
-    );
+    try {
+      return await this.paymentsService.retryPayment(
+        bookingId,
+        user.id,
+        ip.split(',')[0].trim(),
+      );
+    } catch (err) {
+      this.clearCustomerCookiesIfSuspended(err, res);
+      throw err;
+    }
   }
 
   /**

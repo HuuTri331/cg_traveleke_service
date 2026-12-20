@@ -1,11 +1,14 @@
-import { Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { BookingRoom } from '../bookings/entities/booking-room.entity';
+import { BookingOrderTicket } from '../bookings/entities/booking-order-ticket.entity';
 import { Room } from '../rooms/entities/room.entity';
 import { ServiceRequest } from '../services/entities/service-request.entity';
 import { RoomService } from '../services/entities/room-service.entity';
+import { BookingServiceSnapshot } from '../services/entities/booking-service-snapshot.entity';
 import { PaymentTransaction } from '../payments/entities/payment-transaction.entity';
+import { PaymentsModule } from '../payments/payments.module';
 import { OutboxModule } from '../outbox/outbox.module';
 import { StaffAvailabilityModule } from '../staff-availability/staff-availability.module';
 import { BookingCoverageModule } from '../booking-coverage/booking-coverage.module';
@@ -16,6 +19,9 @@ import { BookingBenefitLedger } from './entities/booking-benefit-ledger.entity';
 import { PromotionRefundIntent } from './entities/promotion-refund-intent.entity';
 import { BenefitConsentRecord } from './entities/benefit-consent-record.entity';
 import { PromotionsService } from './promotions.service';
+import { InStayPromotionBalanceCompensationService } from './in-stay-benefit-compensation.service';
+import { PostPaymentRewardSettlementService } from './post-payment-reward-settlement.service';
+import { InStayServiceOrderInvoiceService } from './in-stay-service-order-invoice.service';
 import { PromotionsController } from './promotions.controller';
 
 @Module({
@@ -29,17 +35,30 @@ import { PromotionsController } from './promotions.controller';
       BenefitConsentRecord,
       Booking,
       BookingRoom,
+      BookingOrderTicket,
       Room,
       ServiceRequest,
       RoomService,
+      BookingServiceSnapshot,
       PaymentTransaction,
     ]),
     StaffAvailabilityModule,
     BookingCoverageModule,
     OutboxModule,
+    forwardRef(() => PaymentsModule),
   ],
   controllers: [PromotionsController],
-  providers: [PromotionsService],
-  exports: [PromotionsService],
+  providers: [
+    PromotionsService,
+    InStayPromotionBalanceCompensationService,
+    PostPaymentRewardSettlementService,
+    InStayServiceOrderInvoiceService,
+  ],
+  exports: [
+    PromotionsService,
+    InStayPromotionBalanceCompensationService,
+    PostPaymentRewardSettlementService,
+    InStayServiceOrderInvoiceService,
+  ],
 })
 export class PromotionsModule {}

@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In, Repository } from 'typeorm';
@@ -27,6 +28,11 @@ import {
   hasRemainingCampaignBudget,
   wasOrderCreatedBeforeCampaignEnd,
 } from '../../promotions/promotion-engine';
+import {
+  AUTO_CANCEL_UNPAID_2H_TAG,
+  BookingAbuseGuardService,
+  UNPAID_ABANDON_CANCEL_MS,
+} from './booking-abuse-guard.service';
 
 const ALREADY_PAID_OR_POST_PAY_STATUSES: BookingStatus[] = [
   BookingStatus.PENDING,
@@ -50,6 +56,8 @@ export class PaymentAttemptService {
     private readonly dataSource: DataSource,
     private readonly vnpayService: VnpayService,
     private readonly inventoryService: InventoryService,
+    @Optional()
+    private readonly abuseGuardService?: BookingAbuseGuardService,
   ) {}
 
   /**
@@ -111,6 +119,9 @@ export class PaymentAttemptService {
     if (String(booking.userId) !== String(userId)) {
       throw new ForbiddenException('Bạn không có quyền thao tác thanh toán trên đơn đặt phòng của người khác.');
     }
+    if (this.abuseGuardService) {
+      await this.abuseGuardService.assertUserNotSuspended(userId);
+    }
     if (ALREADY_PAID_OR_POST_PAY_STATUSES.includes(booking.status)) {
       throw new ConflictException(
         `ORDER_ALREADY_PAID: Đơn đặt phòng ${booking.bookingCode} đã được thanh toán hoàn tất. Quý khách không thể mở thanh toán thêm lần nữa — vui lòng chờ bộ phận Lễ tân phân công nhân sự và hỗ trợ nhận phòng theo ngày hẹn.`,
@@ -125,6 +136,65 @@ export class PaymentAttemptService {
     if (booking.checkOutAt && new Date(booking.checkOutAt) <= new Date()) {
       throw new BadRequestException(
         'Kỳ lưu trú của đơn đặt phòng này đã qua thời điểm trả phòng, không thể mở lại thanh toán. Vui lòng tạo đơn đặt phòng mới.',
+      );
+    }
+
+    // Nếu đơn ở PAYMENT_EXPIRED hoặc PAYMENT_FAILED đã quá 2 tiếng không chịu thanh toán lại -> Đưa về CANCELLED & xét vi phạm 3 lần!
+    if (
+      (booking.status === BookingStatus.PAYMENT_EXPIRED ||
+        booking.status === BookingStatus.PAYMENT_FAILED) &&
+      booking.createdAt &&
+      Date.now() - new Date(booking.createdAt).getTime() >= UNPAID_ABANDON_CANCEL_MS
+    ) {
+      const nowCancel = new Date();
+      if (typeof this.dataSource?.transaction === 'function') {
+        await this.dataSource.transaction(async (manager) => {
+          const bRepo = manager.getRepository(Booking);
+          const logRepo = manager.getRepository(BookingStatusLog);
+          const locked = await bRepo.findOne({ where: { id: booking.id } });
+          if (
+            locked &&
+            (locked.status === BookingStatus.PAYMENT_EXPIRED ||
+              locked.status === BookingStatus.PAYMENT_FAILED)
+          ) {
+            const prev = locked.status;
+            locked.status = BookingStatus.CANCELLED;
+            locked.cancelledAt = nowCancel;
+            await bRepo.save(locked);
+            await this.inventoryService
+              ?.releaseHold(
+                locked.id,
+                `${AUTO_CANCEL_UNPAID_2H_TAG} Quá 2 giờ không thanh toán lại`,
+                manager,
+              )
+              .catch(() => null);
+            if (logRepo && typeof logRepo.save === 'function' && typeof logRepo.create === 'function') {
+              await logRepo.save(
+                logRepo.create({
+                  bookingId: locked.id,
+                  oldStatus: prev,
+                  newStatus: BookingStatus.CANCELLED,
+                  changedBy: null,
+                  actorType: 'SYSTEM',
+                  note: `${AUTO_CANCEL_UNPAID_2H_TAG} Tự động hủy đơn do quá 2 giờ khách hàng không hoàn tất thanh toán`,
+                }),
+              );
+            }
+          }
+        });
+      }
+      if (this.abuseGuardService) {
+        const strike = await this.abuseGuardService.evaluatePostAbandonmentStrike(
+          userId,
+          booking.id,
+          'TWO_HOUR_UNPAID_AUTO_CANCELLED',
+        );
+        if (strike.penalized && strike.suspendedUntil) {
+          throw this.abuseGuardService.buildSuspendedException(strike.suspendedUntil);
+        }
+      }
+      throw new BadRequestException(
+        'Đơn đặt phòng này đã bị hủy tự động do quá 2 giờ không hoàn tất thanh toán. Vui lòng đặt đơn mới.',
       );
     }
 
@@ -281,6 +351,11 @@ export class PaymentAttemptService {
           `[PaymentAttempt] QueryDr kiểm tra thất bại: ${err.message}. Tiếp tục đánh dấu EXPIRED và tạo attempt mới.`,
         );
       }
+    }
+
+    // Chặn hành vi đứng ở checkout chờ hết giờ rồi lại mở lại thanh toán giữ phòng lặp đi lặp lại >= 3 lần!
+    if (this.abuseGuardService) {
+      await this.abuseGuardService.checkAndEnforceBeforeRetry(bookingId, userId);
     }
 
     // PHASE C: Short DB transaction - Đánh dấu EXPIRED lượt cũ, reacquire hold, khôi phục PAYMENT_PENDING và mở lượt thanh toán mới
