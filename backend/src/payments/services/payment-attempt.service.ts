@@ -33,6 +33,10 @@ import {
   BookingAbuseGuardService,
   UNPAID_ABANDON_CANCEL_MS,
 } from './booking-abuse-guard.service';
+import {
+  RetryPaymentPricingReconcilerService,
+  RetryPricingEvaluationResult,
+} from './retry-payment-pricing-reconciler.service';
 
 const ALREADY_PAID_OR_POST_PAY_STATUSES: BookingStatus[] = [
   BookingStatus.PENDING,
@@ -58,6 +62,8 @@ export class PaymentAttemptService {
     private readonly inventoryService: InventoryService,
     @Optional()
     private readonly abuseGuardService?: BookingAbuseGuardService,
+    @Optional()
+    private readonly retryPricingReconciler?: RetryPaymentPricingReconcilerService,
   ) {}
 
   /**
@@ -132,6 +138,23 @@ export class PaymentAttemptService {
       booking.status === BookingStatus.REJECTED
     ) {
       throw new BadRequestException('Đơn đặt phòng này đã bị hủy hoặc từ chối, không thể thanh toán lại.');
+    }
+
+    // Chặn mở cổng thanh toán khi khách đã gửi yêu cầu hủy đơn và đang chờ lễ tân xác nhận
+    if (typeof this.dataSource?.query === 'function') {
+      try {
+        const pendingCancelRows = await this.dataSource.query(
+          `SELECT id FROM booking_cancellation_requests WHERE booking_id = ? AND status = 'PENDING' LIMIT 1`,
+          [booking.id],
+        );
+        if (Array.isArray(pendingCancelRows) && pendingCancelRows.length > 0) {
+          throw new ConflictException(
+            `CANCELLATION_PENDING: Đơn đặt phòng ${booking.bookingCode} đang ở trạng thái Chờ nhân viên lễ tân xác nhận hủy đơn, không thể mở phiên thanh toán lúc này.`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof ConflictException) throw err;
+      }
     }
     if (booking.checkOutAt && new Date(booking.checkOutAt) <= new Date()) {
       throw new BadRequestException(
@@ -282,10 +305,12 @@ export class PaymentAttemptService {
               bookingCode: booking.bookingCode,
               attemptNo: latestAttempt.attemptNo,
               txnRef: latestAttempt.txnRef,
+              amount: Number(booking.estimatedTotal),
               paymentUrl: vnpayUrlData.paymentUrl,
               paymentExpiresAt: latestAttempt.gatewayExpireAt.toISOString(),
               holdExpiresAt: hold.holdExpiresAt.toISOString(),
               reused: true,
+              pricingReconciled: null,
             },
           };
         }
@@ -424,62 +449,17 @@ export class PaymentAttemptService {
           manager,
         );
 
-        // Nếu BookingPriceQuote trước đó bị chuyển sang EXPIRED khi hết hạn, kiểm tra & đặt giữ lại ngân sách khuyến mãi
-        if (typeof manager.getRepository === 'function') {
-          const quoteRepo = manager.getRepository(BookingPriceQuote);
-          const campRepo = manager.getRepository(PromotionCampaign);
-          if (quoteRepo && typeof quoteRepo.findOne === 'function') {
-            const expiredQuote = await quoteRepo.findOne({
-              where: { bookingId: currentBooking.id, status: 'EXPIRED' },
-            });
-            if (expiredQuote) {
-              const orderLockedMoment = new Date(
-                expiredQuote.confirmedAt || currentBooking.createdAt || 0,
-              );
-              if (campRepo && typeof campRepo.findOne === 'function') {
-                for (const applied of expiredQuote.appliedCampaigns || []) {
-                  const camp = await campRepo.findOne({
-                    where: { id: applied.campaignId },
-                    lock: { mode: 'pessimistic_write' },
-                  });
-                  const disc = Math.max(0, Math.round(Number(applied.discountAmount || 0)));
-                  const isCancelledCampaign =
-                    !camp ||
-                    [
-                      PromotionCampaignStatus.CANCELLED_BEFORE_START,
-                      PromotionCampaignStatus.CANCELLED_WITH_REMEDIATION,
-                      PromotionCampaignStatus.REJECTED,
-                    ].includes(camp.status);
-                  const submittedInTimeBeforeEnd = camp
-                    ? wasOrderCreatedBeforeCampaignEnd(camp, orderLockedMoment)
-                    : false;
-                  const statusEligibleForLockedOrder =
-                    camp &&
-                    (camp.status === PromotionCampaignStatus.ACTIVE ||
-                      (submittedInTimeBeforeEnd &&
-                        [PromotionCampaignStatus.ENDED, PromotionCampaignStatus.PAUSED].includes(
-                          camp.status,
-                        )));
-
-                  if (
-                    isCancelledCampaign ||
-                    !statusEligibleForLockedOrder ||
-                    !hasRemainingCampaignBudget(camp!, disc)
-                  ) {
-                    throw new ConflictException(
-                      'PROMO_EXPIRED_ON_RETRY: Chương trình khuyến mãi trên đơn hàng cũ đã bị thu hồi hoặc hết ngân sách khả dụng. Vui lòng tạo đơn đặt phòng mới theo bảng giá hiện hành.',
-                    );
-                  }
-                  camp!.budgetReserved = Number(camp!.budgetReserved || 0) + disc;
-                  camp!.redemptionsCount = Number(camp!.redemptionsCount || 0) + 1;
-                  await campRepo.save(camp!);
-                }
-              }
-              expiredQuote.status = 'CONFIRMED';
-              expiredQuote.expiresAt = new Date(Date.now() + 20 * 60 * 1000);
-              await quoteRepo.save(expiredQuote);
-            }
-          }
+        // Tái thẩm định độc lập chương trình khuyến mãi phòng + dịch vụ mua kèm tại thời điểm Thanh toán lại sau khi hết hạn 20 phút:
+        // - Nếu chương trình giảm giá vẫn còn hiệu lực & còn ngân sách: tiếp tục áp dụng giá giảm và đặt giữ lại ngân sách.
+        // - Nếu chương trình giảm giá đã kết thúc / tạm dừng / hết ngân sách: ẩn bỏ KM hết hạn và tự động tính theo giá gốc phòng + giá gốc dịch vụ ban đầu khi đặt!
+        let pricingReconciled: RetryPricingEvaluationResult | null = null;
+        if (this.retryPricingReconciler) {
+          pricingReconciled =
+            await this.retryPricingReconciler.reconcileAndCommitForRetryAttempt(
+              currentBooking,
+              manager,
+              new Date(),
+            );
         }
 
         // Tạo attempt mới (chỉ khi latest attempt đã FAILED hoặc EXPIRED)
@@ -488,6 +468,9 @@ export class PaymentAttemptService {
         });
         const newAttemptNo = pastAttempts + 1;
         const newTxnRef = `${currentBooking.bookingCode}-A${String(newAttemptNo).padStart(2, '0')}`;
+        const payableAmountForRetry = pricingReconciled
+          ? pricingReconciled.payableTotal
+          : Number(currentBooking.estimatedTotal);
 
         // Khôi phục trạng thái đơn hàng từ PAYMENT_EXPIRED hoặc PAYMENT_FAILED về PAYMENT_PENDING cho lượt thanh toán mới
         if (
@@ -501,13 +484,17 @@ export class PaymentAttemptService {
           if (typeof manager.getRepository === 'function') {
             const logRepo = manager.getRepository(BookingStatusLog);
             if (logRepo && typeof logRepo.save === 'function' && typeof logRepo.create === 'function') {
+              const promoLogSuffix =
+                pricingReconciled && pricingReconciled.hadExpiredPromotionsRemoved
+                  ? ` (Chương trình giảm giá cũ đã hết hạn — áp dụng giá gốc phòng & dịch vụ: ${payableAmountForRetry.toLocaleString('vi-VN')}đ)`
+                  : '';
               await logRepo.save(
                 logRepo.create({
                   bookingId: currentBooking.id,
                   oldStatus: prevStatus,
                   newStatus: BookingStatus.PAYMENT_PENDING,
                   changedBy: userId,
-                  note: `Khách hàng mở lại lượt thanh toán mới (#${newTxnRef}) từ Lịch sử đặt phòng`,
+                  note: `Khách hàng mở lại lượt thanh toán mới 20 phút (#${newTxnRef})${promoLogSuffix}`,
                 }),
               );
             }
@@ -516,7 +503,7 @@ export class PaymentAttemptService {
 
         const vnpayUrlData = this.vnpayService.buildPaymentUrl({
           txnRef: newTxnRef,
-          amount: Number(currentBooking.estimatedTotal),
+          amount: payableAmountForRetry,
           orderInfo: `Thanh toan lai don hang ${currentBooking.bookingCode}`,
           ipAddr: clientIp,
         });
@@ -526,7 +513,7 @@ export class PaymentAttemptService {
           provider: 'VNPAY',
           attemptNo: newAttemptNo,
           txnRef: newTxnRef,
-          amount: currentBooking.estimatedTotal,
+          amount: payableAmountForRetry.toFixed(2),
           currency: 'VND',
           status: PaymentTransactionStatus.PENDING,
           gatewayExpireAt: vnpayUrlData.paymentCutoffAt,
@@ -538,10 +525,12 @@ export class PaymentAttemptService {
           bookingCode: currentBooking.bookingCode,
           attemptNo: newAttemptNo,
           txnRef: newTxnRef,
+          amount: payableAmountForRetry,
           paymentUrl: vnpayUrlData.paymentUrl,
           paymentExpiresAt: vnpayUrlData.paymentCutoffAt.toISOString(),
           holdExpiresAt: hold.holdExpiresAt.toISOString(),
           reused: false,
+          pricingReconciled,
         };
       },
       { contextName: 'PaymentAttemptService.retryPayment.phaseC' },

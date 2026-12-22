@@ -84,8 +84,8 @@ export class InventoryService {
       WHERE br.room_id = ? AND b.check_in_at < ? AND b.check_out_at > ?
         AND b.status IN ('PENDING','CONFIRMED','CHECKED_IN','NO_SHOW','CLOSED_NO_SHOW')
         AND NOT EXISTS (SELECT 1 FROM booking_holds bh WHERE bh.booking_id = b.id)
-        AND (b.booking_source IN ('WALK_IN','PHONE') OR EXISTS (
-          SELECT 1 FROM payment_transactions pt WHERE pt.booking_id = b.id AND pt.status = 'PAID'))${lockClause}`,
+        AND EXISTS (
+          SELECT 1 FROM payment_transactions pt WHERE pt.booking_id = b.id AND pt.status = 'PAID')${lockClause}`,
       [roomId, checkOutAt, checkInAt],
     );
 
@@ -706,6 +706,38 @@ export class InventoryService {
 
     if (!hold) {
       return null;
+    }
+
+    hold.status = BookingHoldStatus.RELEASED;
+    hold.releasedAt = new Date();
+    hold.releaseReason = reason;
+    const saved = await holdRepo.save(hold);
+    await this.syncMultiHoldItemsStatusSafe(bookingId, BookingHoldItemStatus.RELEASED, manager);
+    return saved;
+  }
+
+  /**
+   * Giải phóng ngay lập tức mọi giữ chỗ đang chiếm dụng (cả HELD lẫn COMMITTED -> RELEASED)
+   * dùng khi Lễ tân / Quản lý xác nhận hủy đơn đặt phòng (bao gồm cả đơn chưa thanh toán và đơn đã thanh toán).
+   */
+  async releaseAnyActiveHold(
+    bookingId: string,
+    reason: string,
+    manager: EntityManager,
+  ): Promise<BookingHold | null> {
+    const holdRepo = manager.getRepository(BookingHold);
+    const hold = await holdRepo.findOne({
+      where: { bookingId },
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    if (!hold) {
+      return null;
+    }
+
+    if (hold.status === BookingHoldStatus.RELEASED) {
+      await this.syncMultiHoldItemsStatusSafe(bookingId, BookingHoldItemStatus.RELEASED, manager);
+      return hold;
     }
 
     hold.status = BookingHoldStatus.RELEASED;

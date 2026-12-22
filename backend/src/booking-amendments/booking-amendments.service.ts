@@ -173,7 +173,7 @@ export class BookingAmendmentsService {
         );
       }
 
-      const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+      const expiresAt = new Date(Date.now() + 20 * 60 * 1000);
       const initialStatus =
         quote.deltaVnd === 0
           ? BookingAmendmentStatus.READY_TO_COMMIT

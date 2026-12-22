@@ -10,6 +10,7 @@ import { BookingCoverageService } from '../booking-coverage/booking-coverage.ser
 import { BookingDocument } from '../booking-documents/entities/booking-document.entity';
 import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
 import { FolioService } from '../folio/folio.service';
+import { evaluatePaidBookingCancellationEligibility } from '../cancellations/paid-cancellation-eligibility';
 import { PaymentTransaction, PaymentTransactionStatus } from '../payments/entities/payment-transaction.entity';
 import { PrecheckinSubmission } from '../precheckin/entities/precheckin.entity';
 
@@ -74,11 +75,24 @@ export class MyBookingProjectionService {
         booking.status === BookingStatus.CONFIRMED ||
         booking.status === BookingStatus.CHECKED_IN);
 
+    const paidCancelAllowed = booking.checkInAt
+      ? evaluatePaidBookingCancellationEligibility({
+          status: booking.status,
+          checkInAt: booking.checkInAt,
+          checkOutAt: booking.checkOutAt,
+          actualCheckInAt: (booking as any).actualCheckInAt,
+          actualCheckOutAt: (booking as any).actualCheckOutAt,
+          lateCheckInRecoveredAt: (booking as any).lateCheckInRecoveredAt,
+          noShowAt: (booking as any).noShowAt,
+          noShowClosedAt: (booking as any).noShowClosedAt,
+        }).canCancel
+      : booking.status === BookingStatus.PENDING || booking.status === BookingStatus.CONFIRMED;
+
     const allowedActions = {
       canCancel:
         hasVerifiedPaid &&
         !hasPaymentReview &&
-        (booking.status === BookingStatus.PENDING || booking.status === BookingStatus.CONFIRMED),
+        paidCancelAllowed,
       canAmend:
         hasVerifiedPaid &&
         !hasPaymentReview &&

@@ -114,6 +114,114 @@ export class BookingAccessService {
   }
 
   /**
+   * Kiểm tra quyền xác nhận / từ chối hủy đơn đặt phòng CHƯA THANH TOÁN (0đ hoàn tiền):
+   * - ADMIN: toàn quyền
+   * - EMPLOYEE: nhân viên lễ tân hoặc quản lý đang công tác (ACTIVE) tại đúng khách sạn của đơn
+   */
+  async assertCanReviewUnpaidCancellation(
+    booking: { id?: string; hotelId: string; handledBy?: string | null },
+    user: User,
+    runner?: { query?: (sql: string, params?: unknown[]) => Promise<unknown> },
+  ): Promise<void> {
+    await this.assertCanReviewAssignedBookingCancellation(booking, user, runner);
+  }
+
+  /**
+   * Kiểm tra quyền chấp nhận / từ chối yêu cầu hủy đơn đặt phòng từ khách hàng (áp dụng cho cả 2 luồng):
+   * - ADMIN: toàn quyền.
+   * - EMPLOYEE (Quản lý khách sạn — staffRole === 'MANAGER' ACTIVE tại khách sạn của đơn): toàn quyền tại khách sạn đó.
+   * - EMPLOYEE (Nhân viên lễ tân / phục vụ ACTIVE tại khách sạn của đơn):
+   *   + Nếu hóa đơn đã thuộc về một nhân viên lễ tân phụ trách phục vụ trước (`booking.handledBy`):
+   *     CHỈ chính nhân viên lễ tân đang phụ trách hóa đơn đó (hoặc nhân sự đang nhận ủy quyền hợp lệ `booking_coverage_grants` ACTIVE trên đơn)
+   *     mới được quyền chấp nhận / từ chối hủy đơn đó. Nhân viên lễ tân khác không phụ trách hóa đơn này bị chặn 403.
+   *   + Nếu hóa đơn nháp chưa gán `handledBy` (`null`): lễ tân đang công tác ACTIVE tại khách sạn đó được phép tiếp nhận xác nhận hủy.
+   */
+  async assertCanReviewAssignedBookingCancellation(
+    booking: { id?: string; hotelId: string; handledBy?: string | null },
+    user: User,
+    runner?: { query?: (sql: string, params?: unknown[]) => Promise<unknown> },
+  ): Promise<void> {
+    if (!user) {
+      throw new ForbiddenException('Không xác định được tài khoản nhân sự thực hiện.');
+    }
+
+    if (user.role === 'ADMIN') {
+      return;
+    }
+
+    if (user.role !== 'EMPLOYEE') {
+      throw new ForbiddenException(
+        'Chỉ Nhân viên Lễ tân phụ trách hóa đơn, Quản lý khách sạn hoặc Quản trị viên mới có quyền xác nhận hủy đơn đặt phòng.',
+      );
+    }
+
+    const staff = await this.hotelStaffRepo.findOne({
+      where: {
+        staffUserId: String(user.id),
+        hotelId: String(booking.hotelId),
+        status: 'ACTIVE',
+      },
+    });
+
+    if (!staff) {
+      throw new ForbiddenException(
+        'Bạn không thuộc biên chế nhân sự đang công tác tại khách sạn của đơn đặt phòng này.',
+      );
+    }
+
+    if (staff.staffRole === 'MANAGER') {
+      return;
+    }
+
+    let isDelegatedToActor = false;
+    let isCoveredByAnotherDelegate = false;
+
+    if (booking.id && typeof runner?.query === 'function') {
+      try {
+        const now = new Date();
+        const grants = await runner.query(
+          `SELECT delegate_staff_id AS delegateStaffId, scope_mode AS scopeMode
+           FROM booking_coverage_grants
+           WHERE booking_id = ? AND status = 'ACTIVE' AND start_at <= ? AND end_at > ?`,
+          [booking.id, now, now],
+        );
+        if (Array.isArray(grants)) {
+          for (const g of grants as Array<{
+            delegateStaffId?: string | number | null;
+            scopeMode?: string | null;
+          }>) {
+            if (!g?.delegateStaffId) continue;
+            if (String(g.delegateStaffId) === String(user.id)) {
+              isDelegatedToActor = true;
+            } else if (!g.scopeMode || g.scopeMode === 'BOOKING_TASKS') {
+              isCoveredByAnotherDelegate = true;
+            }
+          }
+        }
+      } catch {
+        // Ignore optional coverage table lookup when mocked in unit tests
+      }
+    }
+
+    if (booking.handledBy) {
+      if (isDelegatedToActor) {
+        return;
+      }
+      if (isCoveredByAnotherDelegate) {
+        throw new ForbiddenException(
+          'Hóa đơn đặt phòng này đang trong thời gian ủy quyền cho nhân viên lễ tân khác trực tiếp xử lý.',
+        );
+      }
+      if (String(booking.handledBy) === String(user.id)) {
+        return;
+      }
+      throw new ForbiddenException(
+        'Hóa đơn đặt phòng này thuộc trách nhiệm của nhân viên lễ tân phục vụ trước. Chỉ chính nhân viên lễ tân phụ trách hóa đơn này (hoặc Quản lý khách sạn) mới có quyền xác nhận hủy bỏ đơn.',
+      );
+    }
+  }
+
+  /**
    * Kiểm tra nhân viên có đang công tác (ACTIVE) tại khách sạn cụ thể hay không
    */
   async isEmployeeAtHotel(staffUserId: string, hotelId: string): Promise<boolean> {

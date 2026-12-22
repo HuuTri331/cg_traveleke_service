@@ -531,8 +531,11 @@ export class AuthController {
    */
   @Get('me')
   @UseGuards(JwtAuthGuard)
-  getMe(@CurrentUser() user: User) {
-    const me = this.authService.getMe(user);
+  async getMe(@CurrentUser() user: User) {
+    const me =
+      typeof this.authService.getEnrichedMe === 'function'
+        ? await this.authService.getEnrichedMe(user)
+        : this.authService.getMe(user);
     return {
       success: true,
       data: me,

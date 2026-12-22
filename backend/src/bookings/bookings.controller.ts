@@ -19,7 +19,6 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 import { User } from '../users/entities/user.entity';
 
 import { CreateBookingDto } from './dto/create-booking.dto';
-import { CreateFrontDeskBookingDto } from './dto/create-front-desk-booking.dto';
 import { QueryBookingDto } from './dto/query-booking.dto';
 import { UpdateBookingStatusDto } from './dto/update-booking-status.dto';
 import { ReassignStaffDto } from './dto/reassign-staff.dto';
@@ -225,28 +224,5 @@ export class BookingsController {
       success: true,
       ...result,
     };
-  }
-
-  // ================================
-  // TẠO BOOKING TẠI QUẦY / QUA ĐIỆN THOẠI (Lễ tân / Front Desk)
-  // Section 02.14, 16.1, 17.2, 17.3, 30.3
-  // ================================
-  @Post('front-desk')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN', 'EMPLOYEE')
-  async createFrontDeskBooking(
-    @Body() dto: CreateFrontDeskBookingDto,
-    @CurrentUser() staffUser: User,
-    @Req() req: any,
-  ) {
-    const ip =
-      (req.headers?.['x-forwarded-for'] as string) ||
-      req.socket?.remoteAddress ||
-      '127.0.0.1';
-    return this.bookingsService.createFrontDeskBooking(
-      dto,
-      staffUser,
-      ip.split(',')[0].trim(),
-    );
   }
 }

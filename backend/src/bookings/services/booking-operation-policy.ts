@@ -86,8 +86,8 @@ export async function assertCommittedEntitlement(em: EntityManager, booking: Boo
       where: { bookingId: booking.id, status: PaymentTransactionStatus.PAID },
     });
     if (!paid) throw new ConflictException('Booking website chưa xác nhận thanh toán PAID.');
-  } else if (!['WALK_IN', 'PHONE'].includes(booking.bookingSource) || !booking.createdByStaffId) {
-    throw new ConflictException('Thiếu chứng từ tạo booking tại quầy hợp lệ.');
+  } else {
+    throw new ConflictException('Hệ thống chỉ hỗ trợ thủ tục nhận phòng cho đơn đặt phòng trực tuyến đã thanh toán.');
   }
 }
 

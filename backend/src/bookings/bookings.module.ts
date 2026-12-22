@@ -26,6 +26,7 @@ import { HousekeepingModule } from '../housekeeping/housekeeping.module';
 import { PropertySettingsModule } from '../property-settings/property-settings.module';
 import { InventoryModule } from '../inventory/inventory.module';
 import { PaymentsModule } from '../payments/payments.module';
+import { ServicesModule } from '../services/services.module';
 import { OutboxModule } from '../outbox/outbox.module';
 import { RedisModule } from '../redis/redis.module';
 
@@ -49,6 +50,7 @@ import { RedisModule } from '../redis/redis.module';
     BookingPresenceModule,
     HousekeepingModule,
     PropertySettingsModule,
+    ServicesModule,
     forwardRef(() => PaymentsModule),
     OutboxModule,
     RedisModule,

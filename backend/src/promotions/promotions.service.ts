@@ -1763,7 +1763,7 @@ export class PromotionsService {
       nightlyLines: computed.nightlyLines,
       appliedCampaigns: computed.appliedCampaigns,
       status: 'ACTIVE',
-      expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      expiresAt: new Date(Date.now() + 20 * 60 * 1000),
       version: 1,
     });
     const savedQuote = await this.quoteRepo.save(quote);
@@ -2040,7 +2040,7 @@ export class PromotionsService {
       usageAt: usageAtDate,
       activeCampaigns,
     });
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    const expiresAt = new Date(Date.now() + 20 * 60 * 1000).toISOString();
     const priceHash = createHash('sha256')
       .update(
         JSON.stringify({

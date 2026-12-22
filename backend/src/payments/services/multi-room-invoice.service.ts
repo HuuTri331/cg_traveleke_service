@@ -770,7 +770,7 @@ export class MultiRoomInvoiceService {
       appliedCampaigns: computation.appliedCampaigns,
       ticketLinesJson: computation.ticketLines as unknown as Array<Record<string, unknown>>,
       status: 'ACTIVE',
-      expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      expiresAt: new Date(Date.now() + 20 * 60 * 1000),
       version: 1,
     });
 

@@ -3,10 +3,12 @@ import { Interval } from '@nestjs/schedule';
 import { DataSource, EntityManager, In, LessThanOrEqual } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service';
 import { MailService } from '../mail/mail.service';
+import { ReliableEmailNotificationService } from '../mail/reliable-email-notification.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { VnpayService } from '../payments/vnpay.service';
 import { PaymentsService } from '../payments/payments.service';
 import { RefundService } from '../payments/services/refund.service';
+import { PendingRefundReconciliationWorkerService } from '../payments/services/pending-refund-reconciliation-worker.service';
 import { InventoryService } from '../inventory/inventory.service';
 import {
   BookingHold,
@@ -44,6 +46,8 @@ export class WorkersService {
   private isProcessingTwoHourCancel = false;
   private isProcessingReconciliation = false;
   private isProcessingHousekeepingAlert = false;
+  private isProcessingEmailRetry = false;
+  private isProcessingStuckRefunds = false;
 
   constructor(
     private readonly outboxService: OutboxService,
@@ -61,6 +65,10 @@ export class WorkersService {
     private readonly abuseGuardService?: BookingAbuseGuardService,
     @Optional()
     private readonly postCheckoutCleaningService?: PostCheckoutCleaningService,
+    @Optional()
+    private readonly reliableEmailService?: ReliableEmailNotificationService,
+    @Optional()
+    private readonly pendingRefundWorker?: PendingRefundReconciliationWorkerService,
   ) {}
 
   /**
@@ -79,26 +87,104 @@ export class WorkersService {
           const payload = event.payload;
 
           switch (event.eventType) {
-            case 'mail.payment_success':
-              await this.mailService.sendPaymentSuccessEmail(
-                payload.contactEmail,
-                payload,
-              );
-              break;
+            case 'mail.payment_success': {
+              if (this.reliableEmailService) {
+                let enrichedPayload = payload;
+                let recipient =
+                  payload.recipientEmail || payload.contactEmail || null;
 
-            case 'mail.booking_confirmed':
-              await this.mailService.sendBookingConfirmedEmail(
-                payload.contactEmail,
-                payload,
-              );
-              break;
+                // Nếu event cũ chưa được làm giàu roomLines thì tự dựng lại hóa đơn thực tế vừa thanh toán
+                if (
+                  !Array.isArray(payload.roomLines) &&
+                  payload.bookingId &&
+                  typeof this.dataSource?.getRepository === 'function'
+                ) {
+                  try {
+                    const b = await this.dataSource
+                      .getRepository(Booking)
+                      .findOne({ where: { id: String(payload.bookingId) } });
+                    const p = await this.dataSource
+                      .getRepository(PaymentTransaction)
+                      .findOne({
+                        where: {
+                          bookingId: String(payload.bookingId),
+                          status: PaymentTransactionStatus.PAID,
+                        },
+                        order: { attemptNo: 'DESC' },
+                      });
+                    if (b && p) {
+                      const snap =
+                        await this.reliableEmailService.buildAuthoritativePaidBookingEmailPayload(
+                          b,
+                          p,
+                          { vnpTransactionNo: payload.vnpTransactionNo },
+                        );
+                      enrichedPayload = { ...payload, ...snap.payload };
+                      recipient = snap.recipientEmail || recipient;
+                    }
+                  } catch {}
+                }
 
-            case 'mail.payment_expired':
-              await this.mailService.sendPaymentExpiredEmail(
-                payload.contactEmail,
-                payload,
-              );
+                await this.reliableEmailService.enqueueOrSendOnce({
+                  dispatchKey:
+                    payload.dispatchKey ||
+                    `BOOKING_PAID:booking:${payload.bookingId || payload.bookingCode}`,
+                  notificationKind: 'BOOKING_PAID_SUCCESS',
+                  recipientEmail: recipient,
+                  bookingId: payload.bookingId ? String(payload.bookingId) : null,
+                  referenceCode: payload.bookingCode || null,
+                  payload: enrichedPayload,
+                });
+              } else {
+                await this.mailService.sendPaymentSuccessEmail(
+                  payload.contactEmail,
+                  payload,
+                );
+              }
               break;
+            }
+
+            case 'mail.booking_confirmed': {
+              if (this.reliableEmailService) {
+                await this.reliableEmailService.enqueueOrSendOnce({
+                  dispatchKey:
+                    payload.dispatchKey ||
+                    `BOOKING_CONFIRMED:booking:${payload.bookingId || payload.bookingCode}`,
+                  notificationKind: 'BOOKING_CONFIRMED_BY_STAFF',
+                  recipientEmail: payload.recipientEmail || payload.contactEmail,
+                  bookingId: payload.bookingId ? String(payload.bookingId) : null,
+                  referenceCode: payload.bookingCode || null,
+                  payload,
+                });
+              } else {
+                await this.mailService.sendBookingConfirmedEmail(
+                  payload.contactEmail,
+                  payload,
+                );
+              }
+              break;
+            }
+
+            case 'mail.payment_expired': {
+              if (this.reliableEmailService) {
+                await this.reliableEmailService.enqueueOrSendOnce({
+                  dispatchKey:
+                    payload.dispatchKey ||
+                    `BOOKING_EXPIRED:booking:${payload.bookingId || payload.bookingCode}:attempt:${payload.attemptNo || 1}`,
+                  notificationKind: 'BOOKING_PAYMENT_EXPIRED',
+                  recipientEmail: payload.recipientEmail || payload.contactEmail,
+                  bookingId: payload.bookingId ? String(payload.bookingId) : null,
+                  referenceCode: payload.bookingCode || null,
+                  payload,
+                });
+              } else {
+                await this.mailService.sendPaymentExpiredEmail(
+                  payload.contactEmail,
+                  payload,
+                );
+              }
+              break;
+            }
 
             case 'payment.paid':
               this.realtimeGateway.emitPaymentStatusChanged({
@@ -405,9 +491,19 @@ export class WorkersService {
                   status: 'REFUNDED',
                   amount: payload.amount,
                 });
+                if (this.pendingRefundWorker) {
+                  await this.pendingRefundWorker.dispatchBookingRefundSuccessEmailByIds({
+                    bookingId: payload.bookingId ? String(payload.bookingId) : null,
+                    paymentId: payload.paymentId ? String(payload.paymentId) : null,
+                    txnRef: payload.txnRef ? String(payload.txnRef) : null,
+                    refundAmount: Number(payload.amount || 0),
+                    cancelReason: payload.reason,
+                    providerRef: refundRes.providerRef,
+                  });
+                }
               } else if (refundRes.outcomeStatus === 'UNKNOWN_RECONCILE') {
                 this.logger.warn(
-                  `[Worker] Giao dịch hoàn hủy đơn ${payload.txnRef} ở trạng thái UNKNOWN_RECONCILE — dừng tự động gửi lại để tránh hoàn trùng.`,
+                  `[Worker] Giao dịch hoàn hủy đơn ${payload.txnRef} ở trạng thái UNKNOWN_RECONCILE do sự cố kết nối — sẽ được PendingRefundReconciliationWorkerService tự động đối soát qua QueryDr ngay khi mạng ổn định.`,
                 );
               } else {
                 throw new Error(
@@ -610,7 +706,9 @@ export class WorkersService {
           'Booking',
           booking.id,
           {
+            bookingId: booking.id,
             bookingCode: booking.bookingCode,
+            attemptNo: payment?.attemptNo || 1,
             contactEmail: booking.contactEmail,
             contactName: booking.contactName,
           },
@@ -661,6 +759,17 @@ export class WorkersService {
       });
 
       for (const stale of staleBookings) {
+        const pendingCancelReq = await this.dataSource
+          .query(
+            `SELECT id FROM booking_cancellation_requests WHERE booking_id = ? AND status = 'PENDING' LIMIT 1`,
+            [stale.id],
+          )
+          .catch(() => []);
+        if (Array.isArray(pendingCancelReq) && pendingCancelReq.length > 0) {
+          // Đơn đang ở trạng thái chờ nhân viên lễ tân xác nhận hủy -> giữ nguyên để lễ tân xác nhận chính thức
+          continue;
+        }
+
         const paidOrRefundTx = await this.dataSource.getRepository(PaymentTransaction).findOne({
           where: {
             bookingId: stale.id,
@@ -793,6 +902,138 @@ export class WorkersService {
       await this.bookingAssignmentService.ensureAutomaticAbsenceCoverage();
     } catch (err: any) {
       this.logger.error(`[Worker] Lỗi rà soát phân công bù / thay thế vắng mặt: ${err.message}`);
+    }
+  }
+
+  /**
+   * 5. WORKER GỬI BÙ CÁC THÔNG BÁO GMAIL BỊ CHƯA GỬI ĐƯỢC DO RỚT MẠNG / MẤT ĐIỆN (Mỗi 15 giây)
+   * - Chỉ gửi các bản ghi đang `PENDING` (`sent_at IS NULL`).
+   * - Bản ghi nào đã `SENT` tuyệt đối không bao giờ gửi lại!
+   */
+  @Interval(15000)
+  async sweepUnsentEmailNotifications() {
+    if (this.isProcessingEmailRetry || !this.reliableEmailService) return;
+    this.isProcessingEmailRetry = true;
+    try {
+      await this.reliableEmailService.sweepAndRetryUnsentEmails(25);
+    } catch (err: any) {
+      this.logger.warn(
+        `[ReliableEmailWorker] Lỗi quét thông báo Gmail chưa gửi: ${err?.message}`,
+      );
+    } finally {
+      this.isProcessingEmailRetry = false;
+    }
+  }
+
+  /**
+   * 6. WORKER ĐỐI SOÁT TỰ ĐỘNG CÁC GIAO DỊCH HOÀN TIỀN BỊ TREO (`REFUND_PENDING` / `UNKNOWN_RECONCILE`) (Mỗi 20 giây)
+   * - Tự động đối soát qua QueryDr khi mạng ổn định trở lại để không bao giờ hoàn trùng 2 lần,
+   *   chốt `REFUNDED` và gửi Gmail thông báo kết quả hủy / hoàn tiền cho khách hàng.
+   */
+  @Interval(20000)
+  async sweepStuckRefundTransactions() {
+    if (this.isProcessingStuckRefunds) return;
+    this.isProcessingStuckRefunds = true;
+    try {
+      if (this.pendingRefundWorker) {
+        await this.pendingRefundWorker.sweepAndReconcileStuckRefunds({
+          minStaleSeconds: 15,
+          limit: 15,
+        });
+      }
+      await this.reconcileStuckPromotionRefundIntents(20, 10);
+    } catch (err: any) {
+      this.logger.warn(
+        `[PendingRefundWorker] Lỗi quét đối soát hoàn tiền treo: ${err?.message}`,
+      );
+    } finally {
+      this.isProcessingStuckRefunds = false;
+    }
+  }
+
+  private async reconcileStuckPromotionRefundIntents(
+    minStaleSeconds = 20,
+    limit = 10,
+  ): Promise<void> {
+    if (typeof this.dataSource?.getRepository !== 'function') return;
+    const intentRepo = this.dataSource.getRepository(PromotionRefundIntent);
+    const paymentRepo = this.dataSource.getRepository(PaymentTransaction);
+    if (!intentRepo || typeof intentRepo.find !== 'function') return;
+
+    const threshold = new Date(Date.now() - minStaleSeconds * 1000);
+    const stuckIntents =
+      (await intentRepo.find({
+        where: {
+          status: RefundIntentStatus.UNKNOWN_RECONCILE,
+          updatedAt: LessThanOrEqual(threshold),
+        },
+        take: limit,
+        order: { id: 'ASC' },
+      })) || [];
+
+    for (const intent of stuckIntents) {
+      if (!intent.paymentId || intent.channel !== 'VNPAY_PROVIDER') continue;
+      const payment = await paymentRepo.findOne({
+        where: { id: String(intent.paymentId) },
+      });
+      if (!payment) continue;
+
+      try {
+        const qdr = await this.vnpayService.queryDr({
+          txnRef: payment.txnRef,
+          transactionDate: new Date(
+            payment.payDate || payment.paidAt || payment.createdAt || new Date(),
+          ),
+        });
+        if (!qdr || !qdr.vnp_ResponseCode || qdr.vnp_ResponseCode === '99') {
+          continue;
+        }
+
+        const vnpTxStatus = String(qdr.vnp_TransactionStatus || '');
+        if (
+          qdr.vnp_ResponseCode === '00' &&
+          (vnpTxStatus === '05' || vnpTxStatus === '06')
+        ) {
+          await this.promotionsService.confirmRefundIntentSettlement(
+            { id: 'SYSTEM_REFUND_WORKER', role: 'SYSTEM' },
+            String(intent.id),
+            {
+              providerRef: qdr.vnp_TransactionNo
+                ? String(qdr.vnp_TransactionNo)
+                : `QDR-${payment.txnRef}`,
+              settlementOutcome: 'SANDBOX_SETTLED',
+            },
+          );
+        } else if (qdr.vnp_ResponseCode === '00' && vnpTxStatus === '00') {
+          await this.refundService.clearUnknownReconcileOutcome(
+            intent.idempotencyKey,
+          );
+          const retryRes = await this.refundService.processRefund({
+            paymentId: payment.id,
+            txnRef: payment.txnRef,
+            amount: Number(intent.amount),
+            createBy: 'SYSTEM_REFUND_WORKER',
+            reason: intent.reason || undefined,
+            idempotencyKey: intent.idempotencyKey,
+            channel: intent.channel,
+            payoutReceiptRef: intent.payoutReceiptRef || undefined,
+            isPromotionPartialRefund: true,
+          });
+          if (retryRes.success) {
+            await this.promotionsService.confirmRefundIntentSettlement(
+              { id: 'SYSTEM_REFUND_WORKER', role: 'SYSTEM' },
+              String(intent.id),
+              {
+                providerRef: retryRes.providerRef,
+                payoutReceiptRef: intent.payoutReceiptRef || undefined,
+                settlementOutcome: retryRes.outcomeStatus,
+              },
+            );
+          }
+        }
+      } catch {
+        // Mạng chưa ổn định -> giữ nguyên UNKNOWN_RECONCILE cho chu kỳ quét tiếp theo
+      }
     }
   }
 }

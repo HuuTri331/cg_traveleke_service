@@ -13,13 +13,10 @@ import { InjectRepository } from '@nestjs/typeorm';
 
 import { DataSource, Repository } from 'typeorm';
 import Redis from 'ioredis';
-import * as bcrypt from 'bcrypt';
-import { randomBytes, randomUUID } from 'crypto';
 
 import { Room } from '../rooms/entities/room.entity';
 
 import { CreateBookingDto } from './dto/create-booking.dto';
-import { CreateFrontDeskBookingDto } from './dto/create-front-desk-booking.dto';
 import { QueryBookingDto } from './dto/query-booking.dto';
 import { UpdateBookingStatusDto } from './dto/update-booking-status.dto';
 import { Booking, BookingStatus } from './entities/booking.entity';
@@ -40,23 +37,16 @@ import { assertBookingOperator } from './services/booking-operation-policy';
 import { BookingCoverageService } from '../booking-coverage/booking-coverage.service';
 import { BookingPresenceService } from '../booking-presence/booking-presence.service';
 import { InventoryService } from '../inventory/inventory.service';
+import {
+  RetryPaymentPricingReconcilerService,
+  RetryPricingEvaluationResult,
+} from '../payments/services/retry-payment-pricing-reconciler.service';
+import {
+  BundledPaidServiceItemDto,
+  PreBookedBundledServiceFulfillmentService,
+} from '../services/prebooked-bundled-service-fulfillment.service';
 import { User } from '../users/entities/user.entity';
-import {
-  BenefitKind,
-  PromotionCampaign,
-  PromotionCampaignStatus,
-} from '../promotions/entities/promotion-campaign.entity';
-import { BookingPriceQuote } from '../promotions/entities/booking-price-quote.entity';
-import {
-  BenefitAccountStatus,
-  BookingBenefitAccount,
-} from '../promotions/entities/booking-benefit-account.entity';
-import {
-  BenefitLedgerEntryType,
-  BookingBenefitLedger,
-} from '../promotions/entities/booking-benefit-ledger.entity';
 import { OutboxEvent, OutboxEventStatus } from '../outbox/entities/outbox-event.entity';
-import { computeNightlyQuote, hasRemainingCampaignBudget } from '../promotions/promotion-engine';
 
 import {
   BookingPresenceEvent,
@@ -133,6 +123,11 @@ export class BookingsService {
     private readonly bookingCoverageService?: BookingCoverageService,
     @Optional()
     private readonly bookingPresenceService?: BookingPresenceService,
+    @Optional()
+    @Inject(forwardRef(() => RetryPaymentPricingReconcilerService))
+    private readonly retryPricingReconciler?: RetryPaymentPricingReconcilerService,
+    @Optional()
+    private readonly preBookedBundledService?: PreBookedBundledServiceFulfillmentService,
   ) {
     this.idGen = idGenerator ?? new IdGeneratorService();
   }
@@ -233,8 +228,23 @@ export class BookingsService {
       );
     }
 
-    // Filter theo status
-    if (query.status) {
+    // Filter theo status (hỗ trợ cả filter đặc biệt CANCELLATION_PENDING, REFUND_PENDING, REFUNDED)
+    if (query.status === 'CANCELLATION_PENDING') {
+      qb.andWhere(
+        `EXISTS (
+          SELECT 1 FROM booking_cancellation_requests bcr
+          WHERE bcr.booking_id = b.id AND bcr.status = 'PENDING'
+        )`,
+      );
+    } else if (
+      query.status === 'REFUND_PENDING' ||
+      query.status === 'REFUNDED'
+    ) {
+      qb.andWhere(
+        `(SELECT pt.status FROM payment_transactions pt WHERE pt.booking_id = b.id ORDER BY pt.attempt_no DESC LIMIT 1) = :ptStatus`,
+        { ptStatus: query.status },
+      );
+    } else if (query.status) {
       qb.andWhere('b.status = :status', { status: query.status });
     }
 
@@ -307,6 +317,58 @@ export class BookingsService {
     const ph = bookingIds.map(() => '?').join(',');
     const linesByBooking = new Map<string, Array<Record<string, any>>>();
     const ticketsByBooking = new Map<string, Array<Record<string, any>>>();
+    const latestCancelByBooking = new Map<string, Record<string, any>>();
+    const serviceInvoicesByBooking = new Map<string, Array<Record<string, any>>>();
+    const retryPricingByBooking = new Map<string, RetryPricingEvaluationResult>();
+    let bundledPaidByBooking = new Map<string, BundledPaidServiceItemDto[]>();
+
+    try {
+      const cancelRows = await this.dataSource.query(
+        `SELECT
+           r.id AS cancellationRequestId,
+           r.booking_id AS bookingId,
+           r.status AS cancellationStatus,
+           r.reason AS cancellationReason,
+           r.requester_type AS cancellationRequesterType,
+           r.requested_by AS cancellationRequestedBy,
+           u_req.full_name AS cancellationRequestedByName,
+           r.reviewed_by AS cancellationReviewedBy,
+           u_rev.full_name AS cancellationReviewedByName,
+           r.reviewed_at AS cancellationReviewedAt,
+           r.review_note AS cancellationReviewNote,
+           r.refund_amount AS cancellationRefundAmount,
+           r.created_at AS cancellationRequestedAt
+         FROM booking_cancellation_requests r
+         LEFT JOIN users u_req ON u_req.id = r.requested_by
+         LEFT JOIN users u_rev ON u_rev.id = r.reviewed_by
+         WHERE r.booking_id IN (${ph})
+         ORDER BY
+           CASE WHEN r.status = 'PENDING' THEN 0 WHEN r.status = 'APPROVED' THEN 1 ELSE 2 END ASC,
+           r.id DESC`,
+        bookingIds,
+      );
+      if (Array.isArray(cancelRows)) {
+        for (const cr of cancelRows) {
+          const bKey = String(cr.bookingId);
+          if (!latestCancelByBooking.has(bKey)) {
+            latestCancelByBooking.set(bKey, {
+              cancellationRequestId: String(cr.cancellationRequestId),
+              cancellationStatus: cr.cancellationStatus,
+              cancellationReason: cr.cancellationReason || null,
+              cancellationRequesterType: cr.cancellationRequesterType || null,
+              cancellationRequestedBy: cr.cancellationRequestedBy ? String(cr.cancellationRequestedBy) : null,
+              cancellationRequestedByName: cr.cancellationRequestedByName || null,
+              cancellationReviewedBy: cr.cancellationReviewedBy ? String(cr.cancellationReviewedBy) : null,
+              cancellationReviewedByName: cr.cancellationReviewedByName || null,
+              cancellationReviewedAt: cr.cancellationReviewedAt || null,
+              cancellationReviewNote: cr.cancellationReviewNote || null,
+              cancellationRefundAmount: cr.cancellationRefundAmount ?? '0.00',
+              cancellationRequestedAt: cr.cancellationRequestedAt || null,
+            });
+          }
+        }
+      }
+    } catch {}
 
     try {
       const lineRows = await this.dataSource.query(
@@ -382,6 +444,196 @@ export class BookingsService {
       }
     } catch {}
 
+    try {
+      const svcInvRows = await this.dataSource.query(
+        `SELECT
+           inv.id,
+           inv.invoice_code AS invoiceCode,
+           inv.txn_ref AS txnRef,
+           inv.attempt_no AS attemptNo,
+           inv.booking_id AS bookingId,
+           inv.booking_code AS bookingCode,
+           inv.hotel_id AS hotelId,
+           inv.user_id AS userId,
+           inv.ticket_id AS ticketId,
+           inv.ticket_code AS ticketCode,
+           inv.room_type_id AS roomTypeId,
+           inv.room_type_name AS roomTypeName,
+           inv.room_number AS roomNumber,
+           inv.items_json AS itemsJson,
+           inv.gross_amount AS grossAmount,
+           inv.direct_discount_amount AS directDiscountAmount,
+           inv.benefit_balance_applied AS benefitBalanceApplied,
+           inv.final_payable_amount AS finalPayableAmount,
+           inv.payment_status AS paymentStatus,
+           inv.order_status AS orderStatus,
+           inv.vnp_transaction_no AS vnpTransactionNo,
+           inv.bank_code AS bankCode,
+           inv.paid_at AS paidAt,
+           inv.gateway_expire_at AS gatewayExpireAt,
+           inv.note,
+           inv.confirmed_by AS confirmedBy,
+           inv.confirmed_by_name AS confirmedByName,
+           inv.confirmed_at AS confirmedAt,
+           inv.confirm_note AS confirmNote,
+           inv.cancelled_by AS cancelledBy,
+           inv.cancelled_by_name AS cancelledByName,
+           inv.cancelled_at AS cancelledAt,
+           inv.cancel_reason AS cancelReason,
+           inv.refund_amount AS refundAmount,
+           inv.refund_provider_ref AS refundProviderRef,
+           inv.email_sent_at AS emailSentAt,
+           inv.created_at AS createdAt,
+           inv.updated_at AS updatedAt
+         FROM in_stay_service_invoices inv
+         WHERE inv.booking_id IN (${ph})
+         ORDER BY inv.id DESC`,
+        bookingIds,
+      );
+      if (Array.isArray(svcInvRows)) {
+        const nowMs = Date.now();
+        for (const sr of svcInvRows) {
+          const bKey = String(sr.bookingId);
+          if (!serviceInvoicesByBooking.has(bKey)) {
+            serviceInvoicesByBooking.set(bKey, []);
+          }
+          let items: any[] = [];
+          if (typeof sr.itemsJson === 'string' && sr.itemsJson.trim()) {
+            try {
+              const parsed = JSON.parse(sr.itemsJson);
+              if (Array.isArray(parsed)) items = parsed;
+            } catch {}
+          } else if (Array.isArray(sr.itemsJson)) {
+            items = sr.itemsJson;
+          }
+          let pStatus = String(sr.paymentStatus || 'PAYMENT_PENDING');
+          let oStatus = String(sr.orderStatus || 'PAYMENT_PENDING');
+          if (
+            pStatus === 'PAYMENT_PENDING' &&
+            oStatus === 'PAYMENT_PENDING' &&
+            sr.gatewayExpireAt &&
+            new Date(sr.gatewayExpireAt).getTime() <= nowMs
+          ) {
+            pStatus = 'PAYMENT_EXPIRED';
+            oStatus = 'PAYMENT_EXPIRED';
+          }
+          serviceInvoicesByBooking.get(bKey)!.push({
+            id: String(sr.id),
+            invoiceCode: sr.invoiceCode,
+            txnRef: sr.txnRef,
+            attemptNo: Number(sr.attemptNo || 1),
+            bookingId: String(sr.bookingId),
+            bookingCode: sr.bookingCode,
+            hotelId: String(sr.hotelId),
+            userId: String(sr.userId),
+            ticketId: sr.ticketId ? String(sr.ticketId) : null,
+            ticketCode: sr.ticketCode || null,
+            roomTypeId: String(sr.roomTypeId),
+            roomTypeName: sr.roomTypeName,
+            roomNumber: sr.roomNumber || null,
+            items,
+            grossAmount: Math.round(Number(sr.grossAmount || 0)),
+            directDiscountAmount: Math.round(Number(sr.directDiscountAmount || 0)),
+            benefitBalanceApplied: Math.round(Number(sr.benefitBalanceApplied || 0)),
+            finalPayableAmount: Math.round(Number(sr.finalPayableAmount || 0)),
+            paymentStatus: pStatus,
+            orderStatus: oStatus,
+            vnpTransactionNo: sr.vnpTransactionNo || null,
+            bankCode: sr.bankCode || null,
+            paidAt: sr.paidAt || null,
+            gatewayExpireAt: sr.gatewayExpireAt || null,
+            note: sr.note || null,
+            confirmedBy: sr.confirmedBy ? String(sr.confirmedBy) : null,
+            confirmedByName: sr.confirmedByName || null,
+            confirmedAt: sr.confirmedAt || null,
+            confirmNote: sr.confirmNote || null,
+            cancelledBy: sr.cancelledBy ? String(sr.cancelledBy) : null,
+            cancelledByName: sr.cancelledByName || null,
+            cancelledAt: sr.cancelledAt || null,
+            cancelReason: sr.cancelReason || null,
+            refundAmount: Math.round(Number(sr.refundAmount || 0)),
+            refundProviderRef: sr.refundProviderRef || null,
+            emailSentAt: sr.emailSentAt || null,
+            createdAt: sr.createdAt,
+            updatedAt: sr.updatedAt,
+          });
+        }
+      }
+    } catch {}
+
+    if (this.retryPricingReconciler) {
+      const evalNow = new Date();
+      for (const row of rows) {
+        const bKey = String(row.id || '');
+        if (!bKey) continue;
+        const isPastWindowPending =
+          row.status === 'PAYMENT_PENDING' &&
+          row.paymentStatus !== 'PAID' &&
+          Boolean(
+            (row.gatewayExpireAt && new Date(row.gatewayExpireAt) <= evalNow) ||
+              (row.holdExpiresAt && new Date(row.holdExpiresAt) <= evalNow),
+          );
+        const isExpiredOrFailedUnpaid =
+          row.paymentStatus !== 'PAID' &&
+          (row.status === 'PAYMENT_EXPIRED' ||
+            row.status === 'PAYMENT_FAILED' ||
+            isPastWindowPending);
+
+        if (isExpiredOrFailedUnpaid) {
+          try {
+            const bookingLike = {
+              id: bKey,
+              bookingCode: String(row.bookingCode || ''),
+              hotelId: String(row.hotelId || ''),
+              userId: String(row.userId || ''),
+              checkInAt: row.checkInAt ? new Date(row.checkInAt) : evalNow,
+              checkOutAt: row.checkOutAt
+                ? new Date(row.checkOutAt)
+                : new Date(evalNow.getTime() + 86400000),
+              totalGuests: Number(row.totalGuests || 1),
+              requestedRoomCount: Number(row.requestedRoomCount || row.quantity || 1),
+              estimatedTotal: String(row.estimatedTotal || '0'),
+              status: row.status,
+            } as unknown as Booking;
+
+            const preview = await this.retryPricingReconciler.previewRetryPricing(
+              bookingLike,
+              this.dataSource.manager,
+              evalNow,
+            );
+            if (preview.hasAuthoritativeLines) {
+              retryPricingByBooking.set(bKey, preview);
+            }
+          } catch {}
+        }
+      }
+    }
+
+    if (this.preBookedBundledService) {
+      try {
+        bundledPaidByBooking =
+          await this.preBookedBundledService.buildBundledPaidServicesMapForBookings(
+            rows.map((r) => ({
+              id: String(r.id),
+              bookingCode: String(r.bookingCode || ''),
+              hotelId: String(r.hotelId || ''),
+              hotelName: r.hotelName || null,
+              orderTickets: ticketsByBooking.get(String(r.id)) || [],
+              contactName: r.contactName || null,
+              customerName: r.customerName || null,
+              contactEmail: r.contactEmail || null,
+              customerEmail: r.customerEmail || null,
+              handledBy: r.handledBy || null,
+              handledByName: r.handledByName || null,
+              status: String(r.status || ''),
+              paymentStatus: r.paymentStatus || null,
+              checkInAt: r.checkInAt || null,
+              actualCheckInAt: r.actualCheckInAt || null,
+            })),
+          );
+      } catch {}
+    }
+
     return rows.map((row) => {
       const bKey = String(row.id);
       const lines = linesByBooking.get(bKey) || [];
@@ -424,8 +676,31 @@ export class BookingsService {
             }
           : null;
 
+      const latestCancel = latestCancelByBooking.get(bKey) || null;
+      const retryPricing = retryPricingByBooking.get(bKey) || null;
+
       return {
         ...row,
+        ...(retryPricing
+          ? {
+              estimatedTotal: retryPricing.payableTotal.toFixed(2),
+            }
+          : {}),
+        retryPricing,
+        ...(latestCancel || {
+          cancellationRequestId: null,
+          cancellationStatus: null,
+          cancellationReason: null,
+          cancellationRequesterType: null,
+          cancellationRequestedBy: null,
+          cancellationRequestedByName: null,
+          cancellationReviewedBy: null,
+          cancellationReviewedByName: null,
+          cancellationReviewedAt: null,
+          cancellationReviewNote: null,
+          cancellationRefundAmount: null,
+          cancellationRequestedAt: null,
+        }),
         roomName:
           lines.length > 1
             ? lines.map((l) => `${l.roomName || `Phòng #${l.roomId}`} (x${l.quantity})`).join(', ')
@@ -434,6 +709,8 @@ export class BookingsService {
         bookingLines: lines,
         orderTickets: tickets,
         ticketSummary,
+        inStayServiceInvoices: serviceInvoicesByBooking.get(bKey) || [],
+        bundledPaidServices: bundledPaidByBooking.get(bKey) || [],
       };
     });
   }
@@ -471,6 +748,7 @@ export class BookingsService {
         b.created_at AS createdAt,
         b.actual_check_in_at AS actualCheckInAt,
         b.actual_check_out_at AS actualCheckOutAt,
+        b.late_check_in_recovered_at AS lateCheckInRecoveredAt,
         b.no_show_at AS noShowAt,
         b.no_show_closed_at AS noShowClosedAt,
         b.late_arrival_expected_at AS lateArrivalExpectedAt,
@@ -1159,8 +1437,10 @@ export class BookingsService {
         b.status,
         b.special_request AS specialRequest,
         b.created_at AS createdAt,
+        b.cancelled_at AS cancelledAt,
         b.actual_check_in_at AS actualCheckInAt,
         b.actual_check_out_at AS actualCheckOutAt,
+        b.late_check_in_recovered_at AS lateCheckInRecoveredAt,
         b.no_show_at AS noShowAt,
         b.no_show_closed_at AS noShowClosedAt,
         b.late_arrival_expected_at AS lateArrivalExpectedAt,
@@ -1336,7 +1616,6 @@ export class BookingsService {
         COALESCE(SUM(estimated_total), 0) AS estimatedGrossBookingValue,
         COALESCE(SUM(CASE WHEN status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'NO_SHOW', 'CLOSED_NO_SHOW') THEN estimated_total ELSE 0 END), 0) AS bookedSales,
         COALESCE(SUM(CASE WHEN status IN ('CHECKED_IN', 'COMPLETED') THEN estimated_total ELSE 0 END), 0) AS realizedRevenue,
-        COALESCE(SUM(CASE WHEN booking_source IN ('WALK_IN', 'PHONE') AND status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'NO_SHOW', 'CLOSED_NO_SHOW') THEN estimated_total ELSE 0 END), 0) AS directFrontDeskSales,
         COALESCE(SUM(CASE WHEN (booking_source IS NULL OR booking_source = 'WEBSITE') AND status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'NO_SHOW', 'CLOSED_NO_SHOW') THEN estimated_total ELSE 0 END), 0) AS websiteSales
       FROM bookings ${hotelWhere}
     `, params);
@@ -1403,7 +1682,6 @@ export class BookingsService {
         estimatedGrossBookingValue: Number(salesAttribution?.estimatedGrossBookingValue || 0),
         bookedSales: Number(salesAttribution?.bookedSales || 0),
         realizedRevenue: Number(salesAttribution?.realizedRevenue || 0),
-        directFrontDeskSales: Number(salesAttribution?.directFrontDeskSales || 0),
         websiteSales: Number(salesAttribution?.websiteSales || 0),
         monthlyBookings: Number(monthlyStats?.monthlyBookings || 0),
         monthlyRevenue: Number(monthlyRevenueStats?.monthlyRevenue || 0),
@@ -1478,20 +1756,7 @@ export class BookingsService {
       : '';
     const bookingHotelScopeParams = hotelId ? [hotelId] : isScopedEmployee ? [actorUser!.id] : [];
 
-    // 1. Direct Sales (Walk-in / Phone tạo bởi lễ tân này trong phạm vi khách sạn được phép)
-    const [directSales] = await this.dataSource.query(
-      `
-      SELECT
-        COUNT(*) AS directBookingsCount,
-        COALESCE(SUM(CASE WHEN status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED') THEN estimated_total ELSE 0 END), 0) AS directSalesNet,
-        COALESCE(SUM(CASE WHEN status = 'CANCELLED' THEN estimated_total ELSE 0 END), 0) AS directCancelledAmount
-      FROM bookings
-      WHERE created_by_staff_id = ?${bookingHotelScopeSql}
-      `,
-      [staffUserId, ...bookingHotelScopeParams],
-    );
-
-    // 2. Operational Volume (P1-16: Tính lịch sử phục vụ theo assignment history + sự kiện check-in/out thực tế, tránh mất công A khi chuyển sang B)
+    // 1. Operational Volume (P1-16: Tính lịch sử phục vụ theo assignment history + sự kiện check-in/out thực tế, tránh mất công A khi chuyển sang B)
     const [operationalVolume] = await this.dataSource.query(
       `
       SELECT
@@ -1568,11 +1833,6 @@ export class BookingsService {
 
     return {
       staff: staffInfo ?? { id: staffUserId },
-      directSales: {
-        bookingsCount: Number(directSales?.directBookingsCount || 0),
-        netAmount: Number(directSales?.directSalesNet || 0),
-        cancelledAmount: Number(directSales?.directCancelledAmount || 0),
-      },
       operations: {
         totalHandledBookings: Number(operationalVolume?.totalHandledBookings || 0),
         handledVolumeAmount: Number(operationalVolume?.handledVolumeAmount || 0),
@@ -1637,348 +1897,6 @@ export class BookingsService {
     return {
       message: 'Lấy nhật ký vận hành thành công.',
       data: logs,
-    };
-  }
-
-  // ============================================================
-  // TẠO BOOKING TẠI QUẦY / QUA ĐIỆN THOẠI (Lễ tân / Front Desk)
-  // Section 02.14, 16.1, 17.2, 17.3, 30.3
-  // ============================================================
-  async createFrontDeskBooking(
-    dto: CreateFrontDeskBookingDto,
-    staffUser: User,
-    ip: string,
-  ) {
-    // 1. Kiểm tra phòng tồn tại
-    const room = await this.roomRepository.findOne({
-      where: { id: dto.roomId },
-    });
-
-    if (!room) {
-      throw new NotFoundException('Không tìm thấy phòng đã chọn.');
-    }
-
-    let hotelName = 'Khách sạn';
-    if (room.hotelId) {
-      const [h] = await this.dataSource.query(
-        `SELECT name FROM hotels WHERE id = ? LIMIT 1`,
-        [room.hotelId],
-      );
-      if (h?.name) hotelName = h.name;
-    }
-
-    // 2. Kiểm tra quyền nhân viên: Phải là ADMIN hoặc nhân sự ACTIVE tại khách sạn của phòng này
-    if (staffUser.role !== 'ADMIN') {
-      const isStaffAtHotel = await this.dataSource.query(
-        `SELECT id FROM hotel_staff WHERE hotel_id = ? AND staff_user_id = ? AND status = 'ACTIVE' LIMIT 1`,
-        [room.hotelId, staffUser.id],
-      );
-      if (!isStaffAtHotel || isStaffAtHotel.length === 0) {
-        throw new ForbiddenException(
-          'Bạn không có quyền tạo đơn đặt phòng tại khách sạn này. Yêu cầu thuộc biên chế khách sạn.',
-        );
-      }
-    }
-
-    // 3. Kiểm tra ngày nhận & trả phòng
-    const checkIn = new Date(dto.checkInAt);
-    const checkOut = new Date(dto.checkOutAt);
-    if (isNaN(checkIn.getTime()) || isNaN(checkOut.getTime())) {
-      throw new BadRequestException('Định dạng ngày nhận/trả phòng không hợp lệ.');
-    }
-    if (checkOut <= checkIn) {
-      throw new BadRequestException('Ngày trả phòng phải sau ngày nhận phòng.');
-    }
-
-    if (!this.inventoryService) throw new BadRequestException('Dịch vụ tồn phòng chưa sẵn sàng.');
-
-    // PP-P1-01 & Lỗi 10: Dùng chung động cơ tính giá theo đêm & khuyến mãi (computeNightlyQuote), fail-closed nếu query lỗi
-    const pricePerNight = Number(room.pricePerNight);
-    let activeCampaigns: PromotionCampaign[] = [];
-    if (typeof this.dataSource.getRepository === 'function') {
-      const promoRepo = this.dataSource.getRepository(PromotionCampaign);
-      if (promoRepo && typeof promoRepo.find === 'function') {
-        activeCampaigns = await promoRepo.find({
-          where: { hotelId: String(room.hotelId), status: PromotionCampaignStatus.ACTIVE },
-        });
-      }
-    }
-
-    const quoteCalc = computeNightlyQuote({
-      hotelId: String(room.hotelId),
-      roomId: String(room.id),
-      baseRatePerNight: pricePerNight,
-      roomQuantity: dto.roomCount,
-      totalGuests: dto.totalGuests || 1,
-      checkInAt: checkIn,
-      checkOutAt: checkOut,
-      activeCampaigns,
-    });
-    const nights = quoteCalc.nightsCount;
-    const subtotal = quoteCalc.payableTotal;
-
-    // 6. Tìm hoặc tạo khách hàng theo email (Lỗi 29: Dùng mật khẩu ngẫu nhiên băm bcrypt, không lưu hằng số FRONT_DESK_NO_LOGIN)
-    let customerUserId: string = staffUser.id;
-    const normalizedEmail = dto.contactEmail.trim().toLowerCase();
-    const [existingCustomer] = await this.dataSource.query(
-      `SELECT id FROM users WHERE email = ? AND deleted_at IS NULL LIMIT 1`,
-      [normalizedEmail],
-    );
-
-    if (existingCustomer) {
-      customerUserId = String(existingCustomer.id);
-    } else {
-      const randomWalkInSecret = `WALKIN_${randomUUID()}_${randomBytes(16).toString('hex')}`;
-      const hashedWalkInPassword = await bcrypt.hash(randomWalkInSecret, 10);
-      const insertUser = await this.dataSource.query(
-        `INSERT INTO users (full_name, email, phone, password, role, status, email_verified_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'CUSTOMER', 'INACTIVE', NULL, NOW(), NOW())`,
-        [dto.contactName.trim(), normalizedEmail, dto.contactPhone.trim(), hashedWalkInPassword],
-      );
-      customerUserId = String(insertUser.insertId);
-    }
-
-    // 7. Sinh booking code
-    const bookingCode = this.idGen.generateBookingCode();
-
-    // 8. Transaction lưu booking & decrement room
-    const result = await runWithDeadlockRetry(
-      this.dataSource,
-      async (manager) => {
-        const noteText = dto.note
-          ? `Ghi chú: ${dto.note}`
-          : dto.callReference
-          ? `Mã cuộc gọi: ${dto.callReference}`
-          : '';
-
-        const booking = manager.getRepository(Booking).create({
-          bookingCode,
-          userId: customerUserId,
-          hotelId: room.hotelId,
-          handledBy: staffUser.id,
-          createdByStaffId: staffUser.id,
-          bookingSource: dto.bookingSource,
-          assignmentType: 'FRONT_DESK',
-          assignmentNote: `Đơn tạo trực tiếp tại khách sạn bởi Lễ tân ${staffUser.fullName} (Nguồn: ${dto.bookingSource}). ${noteText}`.trim(),
-          contactName: dto.contactName.trim(),
-          contactEmail: dto.contactEmail.trim(),
-          contactPhone: dto.contactPhone.trim(),
-          checkInAt: checkIn,
-          checkOutAt: checkOut,
-          totalGuests: dto.totalGuests,
-          requestedRoomCount: dto.roomCount,
-          estimatedTotal: String(subtotal),
-          status: BookingStatus.CONFIRMED,
-          specialRequest: dto.specialRequest,
-          confirmedAt: new Date(),
-        });
-
-        const savedBooking = await manager.getRepository(Booking).save(booking);
-        // Same room row lock and interval capacity as website. No global decrement.
-        await this.inventoryService!.createInitialHold({
-          bookingId: savedBooking.id, roomId: room.id, quantity: dto.roomCount,
-          checkInAt: checkIn, checkOutAt: checkOut,
-        }, manager);
-        const committed = await this.inventoryService!.commitHold(savedBooking.id, manager);
-        if (!committed) throw new ConflictException('Không thể chốt giữ phòng tại quầy.');
-
-
-        const bookingRoom = manager.getRepository(BookingRoom).create({
-          bookingId: savedBooking.id,
-          roomId: room.id,
-          quantity: dto.roomCount,
-          pricePerNight: pricePerNight.toFixed(2),
-          nights,
-          subtotal: subtotal.toFixed(2),
-        });
-        await manager.getRepository(BookingRoom).save(bookingRoom);
-
-        // PP-P1-01, FIX-10 & FIX-22: Khóa ngân sách campaign, lưu snapshot báo giá và cấp quyền lợi gói/quota trong CÙNG transaction, fail-closed (KHÔNG bọc try/catch rỗng)
-        if (typeof manager.getRepository === 'function') {
-          const consumedAtIso = new Date().toISOString();
-          const committedCampaigns = (quoteCalc.appliedCampaigns || []).map((ac: any) => ({
-            ...ac,
-            budgetConsumedAt: consumedAtIso,
-          }));
-          const quoteRepo = manager.getRepository(BookingPriceQuote);
-          if (quoteRepo && typeof quoteRepo.save === 'function') {
-            await quoteRepo.save(
-              quoteRepo.create({
-                quoteCode: `QT-${savedBooking.bookingCode}`,
-                hotelId: String(room.hotelId),
-                bookingId: savedBooking.id,
-                userId: customerUserId,
-                roomId: String(room.id),
-                roomQuantity: dto.roomCount,
-                totalGuests: dto.totalGuests || 1,
-                checkInLocalDate: quoteCalc.checkInLocalDate,
-                checkOutLocalDate: quoteCalc.checkOutLocalDate,
-                nightsCount: quoteCalc.nightsCount,
-                baseTotal: quoteCalc.baseTotal,
-                discountTotal: quoteCalc.discountTotal,
-                payableTotal: quoteCalc.payableTotal,
-                currency: 'VND',
-                hotelTimezone: 'Asia/Ho_Chi_Minh',
-                priceHash: quoteCalc.priceHash,
-                nightlyLines: quoteCalc.nightlyLines,
-                appliedCampaigns: committedCampaigns,
-                status: 'CONFIRMED',
-                expiresAt: new Date(Date.now() + 15 * 60 * 1000),
-                confirmedAt: new Date(),
-                version: 1,
-              }),
-            );
-          }
-          if (quoteCalc.appliedCampaigns?.length) {
-            const campRepo = manager.getRepository(PromotionCampaign);
-            if (campRepo && typeof campRepo.findOne === 'function') {
-              for (const applied of quoteCalc.appliedCampaigns) {
-                const lockedCamp = await campRepo.findOne({
-                  where: { id: applied.campaignId },
-                  lock: { mode: 'pessimistic_write' },
-                });
-                if (!lockedCamp || lockedCamp.status !== PromotionCampaignStatus.ACTIVE) {
-                  throw new ConflictException(
-                    'PRICE_CHANGED: Chương trình khuyến mãi vừa tạm dừng hoặc kết thúc, vui lòng tính lại giá tại quầy.',
-                  );
-                }
-                const discAmt = Math.max(0, Math.round(Number(applied.discountAmount || 0)));
-                if (!hasRemainingCampaignBudget(lockedCamp, discAmt)) {
-                  throw new ConflictException(
-                    'PROMO_BUDGET_EXHAUSTED: Ngân sách hoặc số lượt áp dụng chương trình khuyến mãi đã hết.',
-                  );
-                }
-                lockedCamp.budgetConsumed = Number(lockedCamp.budgetConsumed || 0) + discAmt;
-                lockedCamp.redemptionsCount = Number(lockedCamp.redemptionsCount || 0) + 1;
-                await campRepo.save(lockedCamp);
-
-                // FIX-22: Cấp ngay quyền lợi gói/tín dụng dịch vụ (SERVICE_BENEFIT_CREDIT / INCLUDED_QUOTA) cho đơn tại quầy
-                const totalQuota = (lockedCamp.packageConfig?.includedQuotas || []).reduce(
-                  (s, q) => s + Number(q.quantity || 0),
-                  0,
-                );
-                const isServiceBenefit =
-                  lockedCamp.benefitKind === BenefitKind.SERVICE_BENEFIT_CREDIT ||
-                  lockedCamp.benefitKind === BenefitKind.INCLUDED_QUOTA ||
-                  totalQuota > 0;
-                const creditAmt = lockedCamp.benefitKind === BenefitKind.SERVICE_BENEFIT_CREDIT ? discAmt : 0;
-                const accRepo = manager.getRepository(BookingBenefitAccount);
-                const ledgerRepo = manager.getRepository(BookingBenefitLedger);
-
-                if (isServiceBenefit && (creditAmt > 0 || totalQuota > 0) && accRepo && typeof accRepo.save === 'function') {
-                  const dedupeKey = `quote_benefit:booking:${savedBooking.id}:camp:${lockedCamp.id}:v:${lockedCamp.version}`;
-                  const quotaCodes = (lockedCamp.packageConfig?.includedQuotas || [])
-                    .map((q) => String(q.serviceCode || ''))
-                    .filter(Boolean);
-                  const allowedServices = lockedCamp.targetServiceIds?.length
-                    ? lockedCamp.targetServiceIds
-                    : quotaCodes.length
-                      ? quotaCodes
-                      : null;
-                  const createdAcc = await accRepo.save(
-                    accRepo.create({
-                      bookingId: savedBooking.id,
-                      hotelId: String(room.hotelId),
-                      campaignId: lockedCamp.id,
-                      benefitKind: lockedCamp.benefitKind,
-                      sourceType: 'QUOTE_BENEFIT',
-                      status: BenefitAccountStatus.APPROVED,
-                      currency: 'VND',
-                      grantedAmount: creditAmt,
-                      redeemedAmount: 0,
-                      reversedAmount: 0,
-                      refundedAmount: 0,
-                      availableAmount: creditAmt,
-                      grantedQuota: totalQuota,
-                      usedQuota: 0,
-                      availableQuota: totalQuota,
-                      allowedServiceIds: allowedServices,
-                      customerAcceptedCredit: true,
-                      expiresAt: new Date(checkOut),
-                      dedupeKey,
-                      approvedBy: staffUser.id,
-                      approvedAt: new Date(),
-                      note: `Quyền lợi gói/khuyến mãi đơn tại quầy (${lockedCamp.code})`,
-                      version: 1,
-                    }),
-                  );
-                  if (ledgerRepo && typeof ledgerRepo.save === 'function') {
-                    await ledgerRepo.save(
-                      ledgerRepo.create({
-                        accountId: createdAcc.id,
-                        bookingId: savedBooking.id,
-                        hotelId: String(room.hotelId),
-                        campaignId: lockedCamp.id,
-                        entryType: BenefitLedgerEntryType.GRANT,
-                        amountDelta: creditAmt,
-                        balanceAfter: creditAmt,
-                        quotaDelta: totalQuota,
-                        quotaAfter: totalQuota,
-                        performedBy: staffUser.id,
-                        idempotencyKey: `grant:${dedupeKey}`,
-                        reason: `Cấp quyền lợi gói tại quầy (${creditAmt}đ${totalQuota > 0 ? ` +${totalQuota} suất` : ''})`,
-                        metadata: { includedQuotas: lockedCamp.packageConfig?.includedQuotas || [] },
-                      }),
-                    );
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        await manager.getRepository(BookingStatusLog).save(
-          manager.getRepository(BookingStatusLog).create({
-            bookingId: savedBooking.id,
-            oldStatus: null,
-            newStatus: BookingStatus.CONFIRMED,
-            note: `[LỄ TÂN GHI NHẬN] Đơn tạo thành công tại quầy / điện thoại (${dto.bookingSource}). Nhân viên chốt: ${staffUser.fullName} (#${staffUser.id}).`,
-            changedBy: staffUser.id,
-          }),
-        );
-
-        return savedBooking;
-      },
-    );
-
-    // Phát sự kiện realtime
-    if (this.realtimeGateway) {
-      this.realtimeGateway.emitBookingCreated({
-        id: result.id,
-        bookingCode: result.bookingCode,
-        hotelId: room.hotelId,
-        hotelName,
-        userId: customerUserId,
-        contactName: result.contactName,
-        contactPhone: result.contactPhone,
-        contactEmail: result.contactEmail,
-        checkInAt: result.checkInAt.toISOString(),
-        checkOutAt: result.checkOutAt.toISOString(),
-        roomName: room.name,
-        roomCount: result.requestedRoomCount,
-        estimatedTotal: String(result.estimatedTotal),
-        createdAt: result.createdAt.toISOString(),
-      });
-    }
-
-    return {
-      message: `Tạo đơn đặt phòng thành công qua kênh ${dto.bookingSource}.`,
-      data: {
-        bookingId: result.id,
-        bookingCode: result.bookingCode,
-        hotelId: result.hotelId,
-        hotelName,
-        roomName: room.name,
-        customerName: result.contactName,
-        checkInAt: result.checkInAt,
-        checkOutAt: result.checkOutAt,
-        totalGuests: result.totalGuests,
-        roomCount: result.requestedRoomCount,
-        estimatedTotal: result.estimatedTotal,
-        status: result.status,
-        bookingSource: result.bookingSource,
-        handledByName: staffUser.fullName,
-      },
     };
   }
 }

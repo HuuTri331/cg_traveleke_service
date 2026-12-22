@@ -20,8 +20,75 @@ import { User } from '../users/entities/user.entity';
 export class CancellationsController {
   constructor(private readonly cancellationsService: CancellationsService) {}
 
+  // =========================================================================
+  // LUỒNG 1 (TÁCH RIÊNG): HỦY ĐƠN ĐẶT PHÒNG CHƯA THANH TOÁN (0 ₫)
+  // =========================================================================
+
   /**
-   * Khách hàng gửi yêu cầu hủy đơn đặt phòng (kèm hoàn tiền)
+   * Khách hàng / Lễ tân gửi yêu cầu hủy đơn chưa thanh toán (0 ₫)
+   * POST /cancellations/unpaid/request
+   */
+  @Post('unpaid/request')
+  @UseGuards(JwtAuthGuard)
+  createUnpaidOrderRequest(
+    @Body() dto: CreateCancellationRequestDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.cancellationsService.createUnpaidOrderRequest(dto, user);
+  }
+
+  /**
+   * Nhân viên Lễ tân / Quản lý / Admin xác nhận cho hủy đơn chưa thanh toán
+   * PATCH /cancellations/unpaid/:id/review
+   */
+  @Patch('unpaid/:id/review')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN', 'EMPLOYEE')
+  reviewUnpaidOrderRequest(
+    @Param('id') id: string,
+    @Body() dto: ReviewCancellationRequestDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.cancellationsService.reviewUnpaidOrderRequest(id, dto, user);
+  }
+
+  // =========================================================================
+  // LUỒNG 2 (TÁCH RIÊNG): HỦY & HOÀN TIỀN ĐƠN ĐÃ THANH TOÁN (VNPay)
+  // =========================================================================
+
+  /**
+   * Khách hàng / Nhân viên gửi yêu cầu hủy & hoàn tiền đơn đã thanh toán (> 2h trước Check-in)
+   * POST /cancellations/paid/request
+   */
+  @Post('paid/request')
+  @UseGuards(JwtAuthGuard)
+  createPaidBookingRequest(
+    @Body() dto: CreateCancellationRequestDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.cancellationsService.createPaidBookingRequest(dto, user);
+  }
+
+  /**
+   * Quản lý khách sạn (MANAGER) / Admin xét duyệt hủy & hoàn tiền đơn đã thanh toán
+   * PATCH /cancellations/paid/:id/review
+   */
+  @Patch('paid/:id/review')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN', 'EMPLOYEE')
+  reviewPaidBookingRequest(
+    @Param('id') id: string,
+    @Body() dto: ReviewCancellationRequestDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.cancellationsService.reviewPaidBookingRequest(id, dto, user);
+  }
+
+  // =========================================================================
+  // ENDPOINT TƯƠNG THÍCH NGƯỢC (Tự động định tuyến về đúng 1 trong 2 Service)
+  // =========================================================================
+
+  /**
    * POST /cancellations/request
    */
   @Post('request')
@@ -34,7 +101,6 @@ export class CancellationsController {
   }
 
   /**
-   * Quản lý khách sạn / Admin xét duyệt yêu cầu hủy đơn
    * PATCH /cancellations/:id/review
    */
   @Patch(':id/review')

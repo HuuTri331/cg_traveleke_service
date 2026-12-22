@@ -13,6 +13,9 @@ import { VnpayService } from './vnpay.service';
 import { InventoryModule } from '../inventory/inventory.module';
 import { OutboxModule } from '../outbox/outbox.module';
 import { BookingsModule } from '../bookings/bookings.module';
+import { FolioModule } from '../folio/folio.module';
+import { MailModule } from '../mail/mail.module';
+import { PromotionsModule } from '../promotions/promotions.module';
 import { RedisModule } from '../redis/redis.module';
 import { RealtimeModule } from '../realtime/realtime.module';
 
@@ -23,6 +26,8 @@ import { PaymentReconciliationService } from './services/payment-reconciliation.
 import { RefundService } from './services/refund.service';
 import { BookingAbuseGuardService } from './services/booking-abuse-guard.service';
 import { MultiRoomInvoiceService } from './services/multi-room-invoice.service';
+import { RetryPaymentPricingReconcilerService } from './services/retry-payment-pricing-reconciler.service';
+import { PendingRefundReconciliationWorkerService } from './services/pending-refund-reconciliation-worker.service';
 
 @Module({
   imports: [
@@ -37,7 +42,10 @@ import { MultiRoomInvoiceService } from './services/multi-room-invoice.service';
     ]),
     InventoryModule,
     OutboxModule,
+    FolioModule,
+    MailModule,
     forwardRef(() => BookingsModule),
+    forwardRef(() => PromotionsModule),
     RedisModule,
     RealtimeModule,
   ],
@@ -52,6 +60,8 @@ import { MultiRoomInvoiceService } from './services/multi-room-invoice.service';
     PaymentReconciliationService,
     RefundService,
     BookingAbuseGuardService,
+    RetryPaymentPricingReconcilerService,
+    PendingRefundReconciliationWorkerService,
   ],
   exports: [
     PaymentsService,
@@ -63,6 +73,8 @@ import { MultiRoomInvoiceService } from './services/multi-room-invoice.service';
     PaymentReconciliationService,
     RefundService,
     BookingAbuseGuardService,
+    RetryPaymentPricingReconcilerService,
+    PendingRefundReconciliationWorkerService,
   ],
 })
 export class PaymentsModule {}

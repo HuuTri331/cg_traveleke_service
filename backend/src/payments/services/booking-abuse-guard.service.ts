@@ -263,8 +263,8 @@ export class BookingAbuseGuardService implements OnModuleInit {
 
     const lastPenaltyAt = await this.getLastSuspensionAt(userId);
 
-    // 2. Đếm số đơn đang treo chưa thanh toán hiện tại của user
-    const openUnpaidBookings = await bookingRepo.find({
+    // 2. Đếm số đơn đang treo chưa thanh toán hiện tại của user (loại trừ các đơn khách đã chủ động gửi yêu cầu hủy đang chờ lễ tân xác nhận)
+    let openUnpaidBookings = await bookingRepo.find({
       where: {
         userId: String(userId),
         status: In([
@@ -275,6 +275,27 @@ export class BookingAbuseGuardService implements OnModuleInit {
       },
       order: { createdAt: 'DESC' },
     });
+
+    if (openUnpaidBookings.length > 0 && typeof this.dataSource?.query === 'function') {
+      try {
+        const openIds = openUnpaidBookings.map((b) => String(b.id));
+        const ph = openIds.map(() => '?').join(',');
+        const pendingCancelRows = await this.dataSource.query(
+          `SELECT DISTINCT booking_id AS bookingId
+           FROM booking_cancellation_requests
+           WHERE booking_id IN (${ph}) AND status = 'PENDING'`,
+          openIds,
+        );
+        if (Array.isArray(pendingCancelRows) && pendingCancelRows.length > 0) {
+          const pendingCancelIdSet = new Set(
+            pendingCancelRows.map((r: any) => String(r.bookingId)),
+          );
+          openUnpaidBookings = openUnpaidBookings.filter(
+            (b) => !pendingCancelIdSet.has(String(b.id)),
+          );
+        }
+      } catch {}
+    }
 
     // VỤ 1: Đã có từ 4 đơn chưa thanh toán trở lên và tiếp tục gửi thêm đơn mới (> 4 đơn chưa chịu thanh toán)
     if (openUnpaidBookings.length >= MAX_CONCURRENT_UNPAID_BOOKINGS) {
@@ -410,6 +431,11 @@ export class BookingAbuseGuardService implements OnModuleInit {
                SELECT 1 FROM payment_transactions pt
                WHERE pt.booking_id = b.id
                  AND pt.status IN ('PAID', 'PAID_REQUIRES_REVIEW', 'REFUND_PENDING', 'REFUNDED')
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM booking_cancellation_requests bcr
+               WHERE bcr.booking_id = b.id
+                 AND bcr.status IN ('PENDING', 'APPROVED')
              )
            ORDER BY b.id DESC
            LIMIT 10`,

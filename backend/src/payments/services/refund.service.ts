@@ -42,6 +42,82 @@ export class RefundService {
     return this.verifiedOutcomes.get(requestKey) || null;
   }
 
+  async getPersistedOrCachedOutcome(requestKey: string, channel?: string) {
+    const mode =
+      channel && channel !== 'VNPAY_PROVIDER'
+        ? 'MANUAL_TEST'
+        : this.getProviderMode();
+    return await this.loadPersistedOutcome(mode, requestKey);
+  }
+
+  /**
+   * Xóa trạng thái UNKNOWN_RECONCILE tạm thời CHỈ KHI Worker đối soát đã gọi QueryDr xác nhận
+   * cổng VNPay chưa hề ghi nhận lệnh hoàn trước đó (do đứt mạng trước khi gói tin tới VNPay),
+   * cho phép Worker an toàn gửi lại lệnh hoàn tiền.
+   */
+  async clearUnknownReconcileOutcome(requestKey: string): Promise<void> {
+    const mode = this.getProviderMode();
+    this.verifiedOutcomes.delete(`${mode}:${requestKey}`);
+    this.verifiedOutcomes.delete(requestKey);
+    if (typeof this.dataSource?.query === 'function') {
+      await this.dataSource
+        .query(
+          `DELETE FROM payment_refund_outcomes
+           WHERE request_key = ? AND outcome_status = 'UNKNOWN_RECONCILE'`,
+          [requestKey],
+        )
+        .catch(() => null);
+    }
+  }
+
+  /**
+   * Chốt kết quả hoàn tiền thành công từ đối soát QueryDr khi phát hiện VNPay đã xử lý hoàn tiền
+   * trong lúc mạng chập chờn trước đó (tuyệt đối không gọi vnpayService.refund lần 2).
+   */
+  async markSettledFromQueryDr(params: {
+    paymentId?: string;
+    txnRef: string;
+    requestKey: string;
+    amount: number;
+    providerRef?: string;
+    reason?: string;
+  }) {
+    const mode = this.getProviderMode();
+    const paymentRepo = this.dataSource.getRepository(PaymentTransaction);
+    const payment = params.paymentId
+      ? await paymentRepo.findOne({ where: { id: params.paymentId } })
+      : await paymentRepo.findOne({ where: { txnRef: params.txnRef } });
+
+    if (payment) {
+      const paidTotal = Number(payment.amount || 0);
+      const curRefunded = Number(payment.refundAmount || 0);
+      const nextRefunded = Math.min(
+        paidTotal,
+        Math.max(curRefunded, Number(params.amount || paidTotal)),
+      );
+      if (
+        (paidTotal > 0 && nextRefunded >= paidTotal) ||
+        (payment.status === PaymentTransactionStatus.REFUND_PENDING &&
+          nextRefunded > 0)
+      ) {
+        payment.status = PaymentTransactionStatus.REFUNDED;
+      }
+      payment.refundAmount = nextRefunded.toFixed(2);
+      payment.refundedAt = payment.refundedAt || new Date();
+      payment.refundNote =
+        params.reason || 'Đối soát QueryDr xác nhận VNPay đã hoàn tiền thành công';
+      await paymentRepo.save(payment);
+    }
+
+    return await this.rememberOutcome(params.requestKey, mode, {
+      success: true,
+      outcomeStatus: 'SANDBOX_SETTLED',
+      providerRef: params.providerRef || `QDR-VERIFIED-${params.txnRef}`,
+      isSimulated: false,
+      data: { reconciledViaQueryDr: true },
+    });
+  }
+
   private async loadPersistedOutcome(mode: string, requestKey: string) {
     const cached =
       this.verifiedOutcomes.get(`${mode}:${requestKey}`) ||
@@ -310,7 +386,12 @@ export class RefundService {
             if (!lockedPayment) return;
             const curRefunded = Number(lockedPayment.refundAmount || 0);
             const newTotalRefunded = Math.min(paidTotal, curRefunded + effectiveRefundAmount);
-            if (paidTotal > 0 && newTotalRefunded >= paidTotal) {
+            if (
+              (paidTotal > 0 && newTotalRefunded >= paidTotal) ||
+              (lockedPayment.status === PaymentTransactionStatus.REFUND_PENDING &&
+                !params.isPromotionPartialRefund &&
+                newTotalRefunded > 0)
+            ) {
               lockedPayment.status = PaymentTransactionStatus.REFUNDED;
             }
             lockedPayment.refundAmount = newTotalRefunded.toFixed(2);
@@ -320,7 +401,12 @@ export class RefundService {
           });
         } else {
           const newTotalRefunded = prevRefunded + effectiveRefundAmount;
-          if (paidTotal > 0 && newTotalRefunded >= paidTotal) {
+          if (
+            (paidTotal > 0 && newTotalRefunded >= paidTotal) ||
+            (payment.status === PaymentTransactionStatus.REFUND_PENDING &&
+              !params.isPromotionPartialRefund &&
+              newTotalRefunded > 0)
+          ) {
             payment.status = PaymentTransactionStatus.REFUNDED;
           }
           payment.refundAmount = newTotalRefunded.toFixed(2);

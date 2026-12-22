@@ -48,6 +48,19 @@ export interface AuthTokenPayload {
   user: MeResponse;
 }
 
+export interface StaffHotelAssignmentSummary {
+  hotelId: string;
+  hotelName: string | null;
+  staffRole: string;
+  isManager: boolean;
+}
+
+export type StaffPortalResolvedRole =
+  | 'ADMIN'
+  | 'HOTEL_MANAGER'
+  | 'RECEPTIONIST'
+  | 'CUSTOMER';
+
 export interface MeResponse {
   id: string;
   fullName: string;
@@ -61,6 +74,13 @@ export interface MeResponse {
   emailVerifiedAt: Date | null;
   lastLoginAt: Date | null;
   permissions: string[];
+  portalRole?: StaffPortalResolvedRole;
+  isHotelManager?: boolean;
+  isReceptionist?: boolean;
+  managedHotelIds?: string[];
+  assignedHotelIds?: string[];
+  hotelAssignments?: StaffHotelAssignmentSummary[];
+  defaultLandingRoute?: string;
 }
 
 // Hash bcrypt giả lập cố định để chống Timing Attack (User Enumeration) khi email không tồn tại
@@ -1058,7 +1078,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
 
     await this.refreshTokenRepository.save(refreshTokenRecord);
 
-    const userProfile = this.getMe(user);
+    const userProfile = await this.getEnrichedMe(user);
 
     return {
       access_token,
@@ -1320,7 +1340,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
           refresh_token: newRawRefreshToken,
           token_type: 'Bearer',
           expires_in: accessExpiresIn,
-          user: this.getMe(user),
+          user: await this.getEnrichedMe(user),
         };
       },
       { contextName: 'AuthService.rotateRefreshToken' },
@@ -1408,10 +1428,22 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Lấy thông tin user đang đăng nhập kèm danh sách permissions.
+   * Lấy thông tin user đang đăng nhập kèm danh sách permissions cơ bản (synchronous).
    */
   getMe(user: User): MeResponse {
-    const permissions = ROLE_PERMISSIONS[user.role] ?? [];
+    const permissions = [...(ROLE_PERMISSIONS[user.role] ?? [])];
+    const portalRole: StaffPortalResolvedRole =
+      user.role === 'ADMIN'
+        ? 'ADMIN'
+        : user.role === 'CUSTOMER'
+          ? 'CUSTOMER'
+          : 'RECEPTIONIST';
+    const defaultLandingRoute =
+      user.role === 'ADMIN'
+        ? '/dashboard'
+        : user.role === 'CUSTOMER'
+          ? '/home'
+          : '/customers';
 
     return {
       id: user.id,
@@ -1426,6 +1458,96 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       emailVerifiedAt: user.emailVerifiedAt,
       lastLoginAt: user.lastLoginAt,
       permissions,
+      portalRole,
+      isHotelManager: false,
+      isReceptionist: user.role === 'EMPLOYEE',
+      managedHotelIds: [],
+      assignedHotelIds: [],
+      hotelAssignments: [],
+      defaultLandingRoute,
     };
+  }
+
+  /**
+   * Bổ sung phân quyền thực tế ở cấp khách sạn (Quản lý khách sạn vs Nhân viên lễ tân)
+   * và đường dẫn trang đích mặc định ngay khi đăng nhập / làm mới phiên.
+   */
+  async getEnrichedMe(user: User): Promise<MeResponse> {
+    const base = this.getMe(user);
+    if (user.role === 'CUSTOMER') {
+      return base;
+    }
+    if (user.role === 'ADMIN') {
+      return {
+        ...base,
+        permissions: [...new Set([...base.permissions, 'analytics.hotel_statistics', 'customers.read'])],
+        portalRole: 'ADMIN',
+        isHotelManager: false,
+        isReceptionist: false,
+        defaultLandingRoute: '/dashboard',
+      };
+    }
+
+    if (typeof this.dataSource?.query !== 'function') {
+      return base;
+    }
+
+    try {
+      const rows = await this.dataSource.query(
+        `SELECT
+           hs.hotel_id AS hotelId,
+           h.name AS hotelName,
+           hs.staff_role AS staffRole
+         FROM hotel_staff hs
+         LEFT JOIN hotels h ON h.id = hs.hotel_id
+         WHERE hs.staff_user_id = ?
+           AND hs.status = 'ACTIVE'
+           AND (h.id IS NULL OR h.deleted_at IS NULL)
+         ORDER BY hs.assigned_at DESC, hs.id ASC`,
+        [user.id],
+      );
+
+      const assignments: StaffHotelAssignmentSummary[] = (Array.isArray(rows) ? rows : []).map(
+        (r: Record<string, unknown>) => {
+          const roleStr = String(r.staffRole || 'EMPLOYEE');
+          const upper = roleStr.toUpperCase();
+          return {
+            hotelId: String(r.hotelId),
+            hotelName: r.hotelName ? String(r.hotelName) : null,
+            staffRole: roleStr,
+            isManager:
+              upper === 'MANAGER' ||
+              upper === 'QUAN_LY' ||
+              upper === 'OWNER' ||
+              upper === 'CHU_KHACH_SAN',
+          };
+        },
+      );
+
+      const assignedHotelIds = [...new Set(assignments.map((a) => a.hotelId))];
+      const managedHotelIds = [
+        ...new Set(assignments.filter((a) => a.isManager).map((a) => a.hotelId)),
+      ];
+      const isHotelManager = managedHotelIds.length > 0;
+      const isReceptionist = !isHotelManager;
+
+      const extraPerms = isHotelManager
+        ? ['customers.read', 'analytics.hotel_statistics', 'promotions.manage']
+        : ['customers.read'];
+
+      return {
+        ...base,
+        permissions: [...new Set([...base.permissions, ...extraPerms])],
+        portalRole: isHotelManager ? 'HOTEL_MANAGER' : 'RECEPTIONIST',
+        isHotelManager,
+        isReceptionist,
+        managedHotelIds,
+        assignedHotelIds,
+        hotelAssignments: assignments,
+        defaultLandingRoute: isHotelManager ? '/hotel-statistics' : '/customers',
+      };
+    } catch {
+      return base;
+    }
   }
 }

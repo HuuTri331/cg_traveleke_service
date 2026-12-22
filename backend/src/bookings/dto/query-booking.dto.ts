@@ -3,12 +3,19 @@ import {
   IsOptional,
   IsString,
   IsNumberString,
-  IsEnum,
+  IsIn,
   IsInt,
   Min,
   Max,
 } from 'class-validator';
 import { BookingStatus } from '../entities/booking.entity';
+
+export const QUERYABLE_BOOKING_STATUS_FILTERS = [
+  ...Object.values(BookingStatus),
+  'CANCELLATION_PENDING',
+  'REFUND_PENDING',
+  'REFUNDED',
+] as const;
 
 export class QueryBookingDto {
   @IsOptional()
@@ -29,8 +36,14 @@ export class QueryBookingDto {
   search?: string;
 
   @IsOptional()
-  @IsEnum(BookingStatus, { message: 'Trạng thái filter không hợp lệ.' })
-  status?: BookingStatus;
+  @IsIn(QUERYABLE_BOOKING_STATUS_FILTERS, {
+    message: 'Trạng thái filter không hợp lệ.',
+  })
+  status?:
+    | BookingStatus
+    | 'CANCELLATION_PENDING'
+    | 'REFUND_PENDING'
+    | 'REFUNDED';
 
   @IsOptional()
   @IsNumberString()

@@ -98,7 +98,11 @@ export class UsersService {
            AND hs.staff_user_id = ?
            AND hs.status = 'ACTIVE'
          WHERE u.role = 'CUSTOMER' AND u.deleted_at IS NULL
-           AND (hs.staff_role = 'MANAGER' OR b.handled_by = hs.staff_user_id)${hotelFilterSql}
+           AND (
+             UPPER(hs.staff_role) IN ('MANAGER', 'QUAN_LY', 'EMPLOYEE', 'LE_TAN', 'RECEPTIONIST', 'FRONT_DESK')
+             OR b.handled_by = hs.staff_user_id
+             OR b.handled_by IS NULL
+           )${hotelFilterSql}
          ORDER BY u.created_at DESC`,
         params,
       );

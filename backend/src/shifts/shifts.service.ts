@@ -382,23 +382,7 @@ export class ShiftsService {
     }
     const counted = Number(rawCounted);
     const opening = Number(shift.openingCashFloat || 0);
-
-    // Tính tổng tiền mặt thu từ walk-in / lễ tân trong ca này
-    const [cashRows] = await this.dataSource.query(
-      `
-      SELECT COALESCE(SUM(b.estimated_total), 0) AS totalCash
-      FROM bookings b
-      WHERE b.hotel_id = ?
-        AND b.handled_by = ?
-        AND b.booking_source IN ('WALK_IN', 'PHONE')
-        AND b.status = 'CONFIRMED'
-        AND b.created_at >= ?
-      `,
-      [shift.hotelId, staffUserId, shift.startTime || shift.createdAt],
-    );
-
-    const totalCashCollected = Number(cashRows?.totalCash || 0);
-    const expectedClosing = opening + totalCashCollected;
+    const expectedClosing = opening;
     const variance = counted - expectedClosing;
 
     const now = new Date();

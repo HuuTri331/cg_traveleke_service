@@ -44,6 +44,11 @@ import {
   MAX_ABANDONED_HOLD_STRIKES,
   UNPAID_ABANDON_CANCEL_MS,
 } from './services/booking-abuse-guard.service';
+import { InStayVnpayServiceOrderService } from '../promotions/in-stay-vnpay-service-order.service';
+import {
+  RetryPaymentPricingReconcilerService,
+  RetryPricingEvaluationResult,
+} from './services/retry-payment-pricing-reconciler.service';
 
 @Injectable()
 export class PaymentsService {
@@ -81,6 +86,11 @@ export class PaymentsService {
     private readonly redisLockService?: RedisLockService,
     @Optional()
     private readonly abuseGuardService?: BookingAbuseGuardService,
+    @Optional()
+    @Inject(forwardRef(() => InStayVnpayServiceOrderService))
+    private readonly inStayVnpayServiceOrderService?: InStayVnpayServiceOrderService,
+    @Optional()
+    private readonly retryPricingReconciler?: RetryPaymentPricingReconcilerService,
   ) {}
 
   /**
@@ -111,6 +121,18 @@ export class PaymentsService {
     }
 
     const txnRef = queryParams['vnp_TxnRef'];
+
+    // Tách riêng hoàn toàn luồng đối soát VNPay cho hóa đơn đặt mua dịch vụ phòng trong kỳ lưu trú (SRV-...)
+    if (
+      String(txnRef || '').startsWith('SRV-') &&
+      this.inStayVnpayServiceOrderService
+    ) {
+      return await this.inStayVnpayServiceOrderService.processVnpayIpnForServiceOrder(
+        queryParams,
+        true,
+      );
+    }
+
     const vnpAmountRaw = Number(queryParams['vnp_Amount']);
     const vnpAmount = vnpAmountRaw / 100;
     const vnpResponseCode = queryParams['vnp_ResponseCode'];
@@ -385,8 +407,29 @@ export class PaymentsService {
       }
     }
 
-    // Nếu đơn ở PAYMENT_EXPIRED hoặc PAYMENT_FAILED quá 2 tiếng không chịu thanh toán lại -> Tự động chuyển CANCELLED & xét vi phạm 3 lần
+    // Kiểm tra xem đơn có đang ở trạng thái chờ nhân viên lễ tân xác nhận hủy không
+    let pendingCancellation: { id: string; reason: string } | null = null;
+    if (typeof this.dataSource?.query === 'function') {
+      try {
+        const cancelRows = await this.dataSource.query(
+          `SELECT id, reason
+           FROM booking_cancellation_requests
+           WHERE booking_id = ? AND status = 'PENDING'
+           ORDER BY id DESC LIMIT 1`,
+          [bookingId],
+        );
+        if (Array.isArray(cancelRows) && cancelRows.length > 0) {
+          pendingCancellation = {
+            id: String(cancelRows[0].id),
+            reason: String(cancelRows[0].reason || ''),
+          };
+        }
+      } catch {}
+    }
+
+    // Nếu đơn ở PAYMENT_EXPIRED hoặc PAYMENT_FAILED quá 2 tiếng không chịu thanh toán lại (và KHÔNG đang chờ lễ tân xác nhận hủy) -> Tự động chuyển CANCELLED & xét vi phạm 3 lần
     if (
+      !pendingCancellation &&
       (booking.status === BookingStatus.PAYMENT_EXPIRED ||
         booking.status === BookingStatus.PAYMENT_FAILED) &&
       booking.createdAt &&
@@ -458,14 +501,18 @@ export class PaymentsService {
         BookingStatus.CLOSED_NO_SHOW,
       ].includes(booking.status);
 
+    const isCancellationPending = Boolean(pendingCancellation);
+
     const canResumePayment =
       !isAlreadyPaid &&
+      !isCancellationPending &&
       booking.status === BookingStatus.PAYMENT_PENDING &&
       latestPayment?.status === PaymentTransactionStatus.PENDING &&
       Boolean(latestPayment.gatewayExpireAt && new Date(latestPayment.gatewayExpireAt) > now);
 
     const canRetryExpiredPayment =
       !isAlreadyPaid &&
+      !isCancellationPending &&
       (booking.status === BookingStatus.PAYMENT_EXPIRED ||
         booking.status === BookingStatus.PAYMENT_FAILED ||
         latestPayment?.status === PaymentTransactionStatus.EXPIRED ||
@@ -475,6 +522,18 @@ export class PaymentsService {
       Boolean(!booking.checkOutAt || new Date(booking.checkOutAt) > now);
 
     const bookingRoom = await this.bookingRoomRepo.findOne({ where: { bookingId } });
+
+    let retryPricing: RetryPricingEvaluationResult | null = null;
+    if (canRetryExpiredPayment && this.retryPricingReconciler) {
+      retryPricing = await this.retryPricingReconciler
+        .previewRetryPricing(booking, this.dataSource.manager, now)
+        .catch(() => null);
+    }
+
+    const effectiveEstimatedTotal =
+      canRetryExpiredPayment && retryPricing?.hasAuthoritativeLines
+        ? retryPricing.payableTotal
+        : Number(booking.estimatedTotal);
 
     return {
       bookingId: booking.id,
@@ -490,13 +549,17 @@ export class PaymentsService {
       holdStatus: hold?.status || null,
       holdExpiresAt: hold?.holdExpiresAt?.toISOString() || null,
       paymentCutoffAt: latestPayment?.gatewayExpireAt?.toISOString() || null,
-      estimatedTotal: Number(booking.estimatedTotal),
+      estimatedTotal: effectiveEstimatedTotal,
+      retryPricing,
       latestAttemptNo: latestPayment?.attemptNo || 0,
       vnpTransactionNo: paidTx?.vnpTransactionNo || latestPayment?.vnpTransactionNo || null,
       paidAt: paidTx?.paidAt?.toISOString() || null,
       isAlreadyPaid,
       canResumePayment,
       canRetryExpiredPayment,
+      cancellationStatus: isCancellationPending ? 'PENDING' : null,
+      cancellationRequestId: pendingCancellation?.id || null,
+      cancellationReason: pendingCancellation?.reason || null,
     };
   }
 
@@ -504,6 +567,17 @@ export class PaymentsService {
    * Lấy trạng thái thanh toán theo txnRef kèm Resource Authorization (Section 8)
    */
   async getPaymentStatusByTxnRef(txnRef: string, user?: User) {
+    // Tách riêng hoàn toàn tra cứu trạng thái giao dịch dịch vụ lưu trú (SRV-...)
+    if (
+      String(txnRef || '').startsWith('SRV-') &&
+      this.inStayVnpayServiceOrderService
+    ) {
+      return await this.inStayVnpayServiceOrderService.getServicePaymentStatusByTxnRef(
+        txnRef,
+        user,
+      );
+    }
+
     const payment = await this.paymentRepo.findOne({
       where: { txnRef },
     });

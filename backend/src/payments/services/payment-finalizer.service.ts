@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import {
   PaymentTransaction,
@@ -6,7 +6,9 @@ import {
 } from '../entities/payment-transaction.entity';
 import { Booking, BookingStatus } from '../../bookings/entities/booking.entity';
 import { BookingStatusLog } from '../../bookings/entities/booking-status-log.entity';
+import { FolioAutoPostingService } from '../../folio/folio-auto-posting.service';
 import { InventoryService } from '../../inventory/inventory.service';
+import { ReliableEmailNotificationService } from '../../mail/reliable-email-notification.service';
 import { OutboxService } from '../../outbox/outbox.service';
 import { MultiRoomInvoiceService } from './multi-room-invoice.service';
 
@@ -18,6 +20,10 @@ export class PaymentFinalizerService {
     private readonly dataSource: DataSource,
     private readonly inventoryService: InventoryService,
     private readonly outboxService: OutboxService,
+    @Optional()
+    private readonly folioAutoPostingService?: FolioAutoPostingService,
+    @Optional()
+    private readonly reliableEmailService?: ReliableEmailNotificationService,
   ) {}
 
   /**
@@ -85,6 +91,21 @@ export class PaymentFinalizerService {
       const amendmentId = String(
         targetPayment.amendmentId || (targetPayment as any).amendmentId || targetPayment.id,
       );
+
+      if (this.folioAutoPostingService) {
+        await this.folioAutoPostingService.recordAmendmentSurchargePaymentSafe(
+          {
+            bookingId: String(targetBooking.id),
+            hotelId: String(targetBooking.hotelId),
+            amendmentId,
+            paymentId: String(targetPayment.id),
+            txnRef: targetPayment.txnRef,
+            paidAmountVnd: Number(targetPayment.amount || 0),
+            actorId: targetBooking.userId,
+          },
+          manager,
+        );
+      }
 
       await this.outboxService.addEvent(
         manager,
@@ -282,6 +303,23 @@ export class PaymentFinalizerService {
       manager,
     );
 
+    // Tự động ghi bút toán Sổ cái Folio (ROOM_CHARGE + SERVICE_CHARGE + GATEWAY_PAYMENT cân bằng 0đ công nợ)
+    if (this.folioAutoPostingService) {
+      await this.folioAutoPostingService.recordRoomBookingGatewayPaymentSafe(
+        {
+          bookingId: String(targetBooking.id),
+          bookingCode: targetBooking.bookingCode,
+          hotelId: String(targetBooking.hotelId),
+          paymentId: String(targetPayment.id),
+          txnRef: targetPayment.txnRef,
+          vnpTransactionNo: details.vnpTransactionNo || targetPayment.vnpTransactionNo,
+          paidAmountVnd: Number(targetPayment.amount || 0),
+          actorId: targetBooking.userId,
+        },
+        manager,
+      );
+    }
+
     // Ghi nhật ký trạng thái
     await manager.getRepository(BookingStatusLog).save(
       manager.getRepository(BookingStatusLog).create({
@@ -341,22 +379,52 @@ export class PaymentFinalizerService {
       },
     );
 
+    let emailDispatchPayload: Record<string, any> = {
+      dispatchKey: `BOOKING_PAID:booking:${targetBooking.id}`,
+      bookingId: targetBooking.id,
+      bookingCode: targetBooking.bookingCode,
+      recipientEmail: targetBooking.contactEmail,
+      contactEmail: targetBooking.contactEmail,
+      contactName: targetBooking.contactName,
+      amount: targetPayment.amount,
+      vnpTransactionNo: details.vnpTransactionNo,
+      paidAt: targetPayment.paidAt,
+      checkInAt: targetBooking.checkInAt,
+      checkOutAt: targetBooking.checkOutAt,
+      isRetryPayment: Number(targetPayment.attemptNo || 1) > 1,
+    };
+
+    if (this.reliableEmailService) {
+      try {
+        const snapshot =
+          await this.reliableEmailService.buildAuthoritativePaidBookingEmailPayload(
+            targetBooking,
+            targetPayment,
+            { vnpTransactionNo: details.vnpTransactionNo },
+            manager,
+          );
+        emailDispatchPayload = {
+          ...emailDispatchPayload,
+          ...snapshot.payload,
+          dispatchKey: `BOOKING_PAID:booking:${targetBooking.id}`,
+          bookingId: targetBooking.id,
+          recipientEmail: snapshot.recipientEmail || targetBooking.contactEmail,
+          contactEmail: snapshot.recipientEmail || targetBooking.contactEmail,
+          paidAt: targetPayment.paidAt,
+        };
+      } catch (snapErr: any) {
+        this.logger.warn(
+          `[PaymentFinalizer] Không thể dựng snapshot chi tiết email cho booking ${targetBooking.id}: ${snapErr?.message}`,
+        );
+      }
+    }
+
     await this.outboxService.addEvent(
       manager,
       'mail.payment_success',
       'Booking',
       targetBooking.id,
-      {
-        bookingId: targetBooking.id,
-        bookingCode: targetBooking.bookingCode,
-        contactEmail: targetBooking.contactEmail,
-        contactName: targetBooking.contactName,
-        amount: targetPayment.amount,
-        vnpTransactionNo: details.vnpTransactionNo,
-        paidAt: targetPayment.paidAt,
-        checkInAt: targetBooking.checkInAt,
-        checkOutAt: targetBooking.checkOutAt,
-      },
+      emailDispatchPayload,
     );
 
     return {
