@@ -7,9 +7,15 @@ import {
 } from './entities/promotion-campaign.entity';
 import {
   affectsServiceCharge,
+  hasCampaignBenefitPeriodStarted,
   hasRemainingCampaignBudget,
+  isBeforeCampaignBenefitStart,
   toLocalHotelDate,
 } from './promotion-engine';
+import {
+  countPaidPortionsServedBeforeCampaign,
+  ServedPaidPortion,
+} from './paid-service-served-portions';
 import {
   classifyServiceForPromotion,
   PromotionCatalogServiceCandidate,
@@ -31,6 +37,8 @@ export interface PaidServiceUsageRecordForCompensation {
   usageAt: Date;
   chargedAt: Date | null;
   alreadyAppliedCampaignId: string | null;
+  /** Các suất trả tiền đã phục vụ khách, kèm thời điểm phục vụ. */
+  servedPaidPortions?: ServedPaidPortion[];
 }
 
 export interface RentedRoomServiceCatalogMapEntry {
@@ -50,6 +58,9 @@ export interface PostPaymentPaidServiceSupportLine {
   serviceName: string;
   totalOrderedQuantity: number;
   includedFreeUnitsExcluded: number;
+  /** Số suất trả tiền đã phục vụ xong trước khi chương trình bắt đầu (không được bù). */
+  servedBeforeCampaignQuantity: number;
+  /** Số suất trả tiền được bù. */
   paidQuantity: number;
   paidUnitPrice: number;
   paidGrossAmount: number;
@@ -77,30 +88,14 @@ export function isStrictlyPaidServiceCampaign(c: PromotionCampaign): boolean {
   return false;
 }
 
-function resolveCampaignBookingAllowance(
-  camp: PromotionCampaign,
-  alreadyUsedInBooking: number,
-): number {
-  let cap = Number.MAX_SAFE_INTEGER;
-  if (
-    camp.maxDiscountPerBooking !== null &&
-    camp.maxDiscountPerBooking !== undefined &&
-    Number(camp.maxDiscountPerBooking) > 0
-  ) {
-    cap = Math.min(
-      cap,
-      Math.max(0, Math.round(Number(camp.maxDiscountPerBooking)) - alreadyUsedInBooking),
-    );
-  }
-  if (camp.budgetTotal !== null && camp.budgetTotal !== undefined) {
-    const availBudget =
-      Math.round(Number(camp.budgetTotal)) -
-      Math.round(Number(camp.budgetReserved || 0)) -
-      Math.round(Number(camp.budgetConsumed || 0)) +
-      Math.round(Number(camp.budgetReversed || 0));
-    cap = Math.min(cap, Math.max(0, availBudget));
-  }
-  return Math.max(0, cap);
+function resolveRemainingCampaignBudget(camp: PromotionCampaign): number {
+  if (camp.budgetTotal === null || camp.budgetTotal === undefined) return Number.MAX_SAFE_INTEGER;
+  const availBudget =
+    Math.round(Number(camp.budgetTotal)) -
+    Math.round(Number(camp.budgetReserved || 0)) -
+    Math.round(Number(camp.budgetConsumed || 0)) +
+    Math.round(Number(camp.budgetReversed || 0));
+  return Math.max(0, availBudget);
 }
 
 /**
@@ -201,7 +196,9 @@ function doesServiceCampaignMatchTargetAndRoomScope(
  * 2. Dịch vụ được giảm giá PHẢI LÀ DỊCH VỤ TRẢ PHÍ (> 0đ) VÀ ĐANG CÓ TRONG CHÍNH LOẠI PHÒNG MÀ KHÁCH HÀNG ĐANG THUÊ.
  * 3. Khách hàng đã thực sự thanh toán / mua các suất trả phí của dịch vụ đó trước khi chương trình diễn ra
  *    (không tính dịch vụ miễn phí mặc định, không tính suất miễn phí đầu của Suite, chỉ tính đúng các suất trả tiền!).
- * 4. Thời gian lưu trú / sử dụng dịch vụ nằm trong đợt diễn ra chương trình `[stayStartDate, stayEndExclusiveDate)`.
+ * 4. Kỳ ở có đêm nằm trong đợt diễn ra chương trình `[stayStartDate, stayEndExclusiveDate)`.
+ * 5. Suất trả tiền CHƯA phục vụ khách lúc chương trình bắt đầu. Suất đã dùng xong trước đó thì không bù;
+ *    dùng một phần thì chỉ bù các suất còn lại.
  *
  * Kết quả: Tính chính xác tổng chi phí bổ trợ / hỗ trợ lại cho khách hàng theo chương trình giảm giá dịch vụ,
  * hoàn toàn tách biệt khỏi luồng tính tiền thuê phòng mỗi đêm.
@@ -215,7 +212,7 @@ export function calculatePostPaymentPaidServiceCompensation(params: {
   usedPaidServices: PaidServiceUsageRecordForCompensation[];
   priorGrantedByUsageKey: Map<string, number>;
   alreadyGrantedDedupeKeys: Set<string>;
-  bookingUsedByCampaign: Map<string, number>;
+  now?: Date;
 }): {
   lines: PostPaymentPaidServiceSupportLine[];
   totalServiceSupportAmount: number;
@@ -229,7 +226,6 @@ export function calculatePostPaymentPaidServiceCompensation(params: {
     usedPaidServices,
     priorGrantedByUsageKey,
     alreadyGrantedDedupeKeys,
-    bookingUsedByCampaign,
   } = params;
 
   if (!campaign || campaign.status !== PromotionCampaignStatus.ACTIVE) {
@@ -239,6 +235,10 @@ export function calculatePostPaymentPaidServiceCompensation(params: {
     return { lines: [], totalServiceSupportAmount: 0 };
   }
   if (usedPaidServices.length === 0) {
+    return { lines: [], totalServiceSupportAmount: 0 };
+  }
+  // Chương trình bật sẵn nhưng chưa tới ngày bắt đầu: chưa biết suất nào còn lại nên chưa cộng tiền
+  if (!hasCampaignBenefitPeriodStarted(campaign, params.now)) {
     return { lines: [], totalServiceSupportAmount: 0 };
   }
 
@@ -296,39 +296,38 @@ export function calculatePostPaymentPaidServiceCompensation(params: {
       continue;
     }
 
-    // 3. Chỉ xét bù cho khoản đã thanh toán / phát sinh TRƯỚC KHI chương trình giảm giá công bố
+    // 3. Chỉ xét bù cho khoản đã thanh toán TRƯỚC. Thanh toán khi chương trình đang chạy thì đã được giảm ngay trên hóa đơn.
+    const isInStayOrder = usage.sourceKind === 'IN_STAY_SERVICE_REQUEST';
+    if (usage.chargedAt) {
+      if (isInStayOrder) {
+        if (!isBeforeCampaignBenefitStart(usage.chargedAt, campaign)) continue;
+      } else if (
+        campPublishedMoment &&
+        usage.chargedAt.getTime() > new Date(campPublishedMoment).getTime() + 1000
+      ) {
+        continue;
+      }
+    }
+
+    // 4. Kỳ ở phải có đêm trong đợt; dịch vụ hẹn giờ sau khi đợt kết thúc thì không tính
+    const hasOverlappingStayNight = stayNights.some(
+      (nd) => nd >= campaign.stayStartDate && nd < campaign.stayEndExclusiveDate,
+    );
+    if (!hasOverlappingStayNight) continue;
     if (
-      usage.chargedAt &&
-      campPublishedMoment &&
-      usage.chargedAt.getTime() > new Date(campPublishedMoment).getTime() + 1000
+      isInStayOrder &&
+      toLocalHotelDate(usage.usageAt, tz) >= campaign.stayEndExclusiveDate
     ) {
       continue;
     }
 
-    // 4. Kiểm tra giao thời gian lưu trú / sử dụng với đợt khuyến mãi
-    if (usage.sourceKind === 'IN_STAY_SERVICE_REQUEST') {
-      const usageLocalDate = toLocalHotelDate(usage.usageAt, tz);
-      if (!(usageLocalDate >= campaign.stayStartDate && usageLocalDate < campaign.stayEndExclusiveDate)) {
-        continue;
-      }
-      const hourParts = new Intl.DateTimeFormat('en-GB', {
-        timeZone: tz,
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }).formatToParts(usage.usageAt);
-      const h = parseInt(hourParts.find((p) => p.type === 'hour')?.value || '0', 10);
-      const m = parseInt(hourParts.find((p) => p.type === 'minute')?.value || '0', 10);
-      const decimalHour = h + m / 60;
-      const startH = campaign.serviceStartHour ?? 0;
-      const endH = campaign.serviceEndHour ?? 24;
-      if (!(decimalHour >= startH && decimalHour < endH)) continue;
-    } else {
-      const hasOverlappingStayNight = stayNights.some(
-        (nd) => nd >= campaign.stayStartDate && nd < campaign.stayEndExclusiveDate,
-      );
-      if (!hasOverlappingStayNight) continue;
-    }
+    // 5. Suất đã phục vụ xong trước khi chương trình bắt đầu thì không bù
+    const servedBeforeCampaignQuantity = Math.min(
+      usage.paidQuantity,
+      countPaidPortionsServedBeforeCampaign(usage.servedPaidPortions, campaign),
+    );
+    const eligibleQuantity = usage.paidQuantity - servedBeforeCampaignQuantity;
+    if (eligibleQuantity <= 0) continue;
 
     if (
       Number(campaign.minOrderAmount || 0) > 0 &&
@@ -358,38 +357,28 @@ export function calculatePostPaymentPaidServiceCompensation(params: {
       0,
       Math.min(perUnitRawDiscount, perUnitFloorMax),
     );
-    const campaignFullServiceDiscount = perUnitCampaignDiscount * usage.paidQuantity;
+    const campaignFullServiceDiscount = perUnitCampaignDiscount * eligibleQuantity;
 
     const priorGrantedForUsage = priorGrantedByUsageKey.get(usage.usageKey) || 0;
-    const alreadyEnjoyedDiscount = usage.alreadyDiscountedAmount + priorGrantedForUsage;
+    const directDiscountOnEligible = Math.round(
+      (usage.alreadyDiscountedAmount * eligibleQuantity) / usage.paidQuantity,
+    );
+    const alreadyEnjoyedDiscount = directDiscountOnEligible + priorGrantedForUsage;
     let missingServiceDelta = Math.max(
       0,
       campaignFullServiceDiscount - alreadyEnjoyedDiscount,
     );
     if (missingServiceDelta <= 0) continue;
 
-    const alreadyUsedForCamp = bookingUsedByCampaign.get(String(campaign.id)) || 0;
-    const remainingAllowance = resolveCampaignBookingAllowance(
-      campaign,
-      alreadyUsedForCamp,
-    );
-    missingServiceDelta = Math.min(missingServiceDelta, remainingAllowance);
+    missingServiceDelta = Math.min(missingServiceDelta, resolveRemainingCampaignBudget(campaign));
     if (missingServiceDelta <= 0) continue;
     if (!hasRemainingCampaignBudget(campaign, missingServiceDelta)) continue;
-
-    bookingUsedByCampaign.set(
-      String(campaign.id),
-      alreadyUsedForCamp + missingServiceDelta,
-    );
 
     const totalOrderedQuantity =
       usage.totalOrderedQuantity !== undefined && usage.totalOrderedQuantity > 0
         ? usage.totalOrderedQuantity
         : usage.includedFreeUnitsExcluded + usage.paidQuantity;
-    const perUnitSupportAmount =
-      usage.paidQuantity > 0
-        ? Math.round(missingServiceDelta / usage.paidQuantity)
-        : 0;
+    const perUnitSupportAmount = Math.round(missingServiceDelta / eligibleQuantity);
 
     lines.push({
       flowKind: 'PAID_ROOM_SERVICE',
@@ -401,9 +390,12 @@ export function calculatePostPaymentPaidServiceCompensation(params: {
       serviceName: usage.serviceName,
       totalOrderedQuantity,
       includedFreeUnitsExcluded: usage.includedFreeUnitsExcluded,
-      paidQuantity: usage.paidQuantity,
+      servedBeforeCampaignQuantity,
+      paidQuantity: eligibleQuantity,
       paidUnitPrice: usage.paidUnitPrice,
-      paidGrossAmount: usage.paidGrossAmount,
+      paidGrossAmount: Math.round(
+        (usage.paidGrossAmount * eligibleQuantity) / usage.paidQuantity,
+      ),
       perUnitCampaignDiscount,
       perUnitSupportAmount,
       campaignFullServiceDiscount,

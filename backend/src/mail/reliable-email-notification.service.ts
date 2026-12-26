@@ -17,7 +17,9 @@ export type ReliableEmailKind =
   | 'INSTAY_SERVICE_PAID_SUCCESS'
   | 'INSTAY_SERVICE_READY'
   | 'INSTAY_SERVICE_REFUNDED'
-  | 'PREBOOKED_BUNDLED_SERVICE_READY';
+  | 'PREBOOKED_BUNDLED_SERVICE_READY'
+  | 'EXTRA_GUEST_INVOICE_ISSUED'
+  | 'EXTRA_GUEST_INVOICE_PAID';
 
 export type ReliableEmailStatus =
   | 'PENDING'
@@ -303,6 +305,9 @@ export class ReliableEmailNotificationService {
           to,
           payload as any,
         );
+      case 'EXTRA_GUEST_INVOICE_ISSUED':
+      case 'EXTRA_GUEST_INVOICE_PAID':
+        return await this.mailService.sendExtraGuestInvoiceEmail(to, payload as any);
       default:
         return false;
     }
@@ -539,7 +544,7 @@ export class ReliableEmailNotificationService {
   async buildAuthoritativePaidBookingEmailPayload(
     booking: Booking,
     payment: PaymentTransaction,
-    details?: { vnpTransactionNo?: string | null },
+    details?: { vnpTransactionNo?: string | null; walletAmount?: number },
     em?: EntityManager,
   ): Promise<{
     recipientEmail: string | null;
@@ -673,6 +678,9 @@ export class ReliableEmailNotificationService {
     }
 
     const paidAmount = Math.max(0, Math.round(Number(payment.amount || booking.estimatedTotal || 0)));
+    const walletAmount = Math.max(0, Math.round(Number(details?.walletAmount || 0)));
+    // Tiền ví là tiền của khách, không phải khoản giảm giá của chương trình
+    const invoiceTotal = paidAmount + walletAmount;
     const computedRoomsGross = roomLines.reduce((s, r) => s + r.baseSubtotal, 0);
     const computedServicesGross = paidServiceLines.reduce(
       (s, l) => s + l.grossAmount,
@@ -683,11 +691,11 @@ export class ReliableEmailNotificationService {
         ? computedRoomsGross + computedServicesGross
         : quote && Number(quote.baseTotal || 0) > 0
           ? Math.round(Number(quote.baseTotal))
-          : paidAmount;
+          : invoiceTotal;
 
     // Số tiền giảm thực tế trên giao dịch vừa thanh toán thành công:
     // Nếu khách Thanh toán lại sau khi hết KM -> paidAmount === originalGrossTotal => actualDiscount === 0!
-    const actualDiscount = Math.max(0, originalGrossTotal - paidAmount);
+    const actualDiscount = Math.max(0, originalGrossTotal - invoiceTotal);
     const appliedPromotions =
       actualDiscount > 0 && Array.isArray(quote?.appliedCampaigns)
         ? quote!.appliedCampaigns
@@ -708,6 +716,7 @@ export class ReliableEmailNotificationService {
         bookingCode: booking.bookingCode,
         contactName,
         amount: paidAmount,
+        walletAmount,
         vnpTransactionNo:
           details?.vnpTransactionNo || payment.vnpTransactionNo || payment.txnRef,
         checkInAt: booking.checkInAt,

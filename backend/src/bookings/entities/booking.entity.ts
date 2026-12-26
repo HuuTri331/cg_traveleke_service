@@ -83,22 +83,6 @@ export class Booking {
   assignmentNote!: string | null;
 
   @Column({
-    name: 'booking_source',
-    type: 'varchar',
-    length: 30,
-    default: 'WEBSITE',
-  })
-  bookingSource!: string;
-
-  @Column({
-    name: 'created_by_staff_id',
-    type: 'bigint',
-    unsigned: true,
-    nullable: true,
-  })
-  createdByStaffId!: string | null;
-
-  @Column({
     name: 'reassigned_at',
     type: 'datetime',
     nullable: true,

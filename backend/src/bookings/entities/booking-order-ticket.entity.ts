@@ -118,6 +118,14 @@ export class BookingOrderTicket {
   @Column({ name: 'checked_in_by', type: 'bigint', unsigned: true, nullable: true })
   checkedInBy!: string | null;
 
+  /** Số khách thực tế vào ở phòng này; null = đơn cũ chưa ghi, tính theo số khách đã đặt */
+  @Column({ name: 'checked_in_guest_count', type: 'smallint', unsigned: true, nullable: true })
+  checkedInGuestCount!: number | null;
+
+  /** Trong số khách thực tế, bao nhiêu bé dưới 9 tuổi (miễn phí, ở cùng người lớn). */
+  @Column({ name: 'checked_in_children_count', type: 'smallint', unsigned: true, nullable: true })
+  checkedInChildrenCount!: number | null;
+
   @Column({ name: 'checked_out_at', type: 'datetime', nullable: true })
   checkedOutAt!: Date | null;
 

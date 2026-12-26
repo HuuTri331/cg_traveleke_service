@@ -120,6 +120,12 @@ export class UnpaidOrderCancellationService {
       );
     }
 
+    if (dto.ticketIds) {
+      throw new BadRequestException(
+        'Đơn chưa thanh toán chỉ có thể hủy cả đơn. Hủy riêng từng vé chỉ áp dụng cho đơn đã thanh toán.',
+      );
+    }
+
     if (
       Boolean(
         (booking as unknown as { actualCheckInAt?: Date | null })

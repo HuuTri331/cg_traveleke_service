@@ -1,12 +1,11 @@
 import {
   BadRequestException,
-  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, Repository } from 'typeorm';
+import { EntityManager, In, Repository } from 'typeorm';
 import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
 import { assertBookingOperator } from '../bookings/services/booking-operation-policy';
 import {
@@ -29,14 +28,10 @@ import {
   BenefitAccountStatus,
   BookingBenefitAccount,
 } from './entities/booking-benefit-account.entity';
-import {
-  BenefitLedgerEntryType,
-  BookingBenefitLedger,
-} from './entities/booking-benefit-ledger.entity';
+import { BookingBenefitLedger } from './entities/booking-benefit-ledger.entity';
 import {
   computeServiceItemPricing,
   enumerateStayNights,
-  hasRemainingCampaignBudget,
   toLocalHotelDate,
 } from './promotion-engine';
 import { classifyServiceForPromotion } from './paid-service-promotion-policy';
@@ -81,12 +76,6 @@ export interface InStayServiceInvoicePreviewInput {
   invoiceCreatedAt?: Date | string;
 }
 
-export interface CreateInStayServiceInvoiceInput extends InStayServiceInvoicePreviewInput {
-  paymentMethod?: 'DIRECT_PAYMENT' | 'BENEFIT_BALANCE' | 'COMBINED';
-  paymentReference?: string;
-  note?: string;
-}
-
 export interface InStayServiceInvoicePreviewResult {
   bookingId: string;
   bookingCode: string;
@@ -117,14 +106,6 @@ export interface InStayServiceInvoicePreviewResult {
   finalPayableAmount: number;
 }
 
-export interface InStayServiceInvoiceCreatedResult extends InStayServiceInvoicePreviewResult {
-  invoiceCode: string;
-  serviceRequestId: number;
-  paymentStatus: 'PAID_IMMEDIATELY';
-  remainingCustomerServiceBalance: number;
-  createdAt: string;
-}
-
 const ELIGIBLE_BOOKING_STATUSES_FOR_SERVICE_PURCHASE = new Set<string>([
   BookingStatus.PENDING,
   BookingStatus.CONFIRMED,
@@ -132,16 +113,9 @@ const ELIGIBLE_BOOKING_STATUSES_FOR_SERVICE_PURCHASE = new Set<string>([
 ]);
 
 /**
- * LUỒNG ĐỘC LẬP SỐ 3: ĐẶT MUA & TẠO HÓA ĐƠN THANH TOÁN DỊCH VỤ TRẢ PHÍ NGAY TRONG KỲ LƯU TRÚ
- *
- * - Tách riêng hoàn toàn khỏi 2 luồng xét bù hậu thanh toán (Luồng 1 Tiền phòng & Luồng 2 Dịch vụ đã mua trước).
- * - Khi khách đang lưu trú (VD: thuê phòng Deluxe, ban đầu chỉ mua 2 suất Buffet mà không mua Spa;
- *   trong lúc đang ở khách sạn mở chương trình giảm giá cho dịch vụ Spa):
- *   + Không xét bù cho Buffet (vì chương trình chỉ giảm Spa).
- *   + Ngay thời điểm chương trình giảm giá Spa đang diễn ra, nếu khách đặt mua & thanh toán Spa,
- *     hệ thống tạo hóa đơn dịch vụ và ÁP DỤNG GIẢM NGAY LẬP TỨC số tiền giảm giá Spa mà Quản lý đã thiết lập!
- *   + Lưu đầy đủ `appliedCampaignId`, `campaignVersion`, `originalPriceSnapshot` và `totalPrice` sau giảm,
- *     đảm bảo không bao giờ bị tính bù trùng lần 2.
+ * Danh mục và báo giá dịch vụ trả phí khách có thể mua thêm trong kỳ ở (đã trừ suất miễn phí và giảm giá).
+ * Chỉ xem giá, không tạo phiếu và không ghi nhận tiền: mua thật luôn đi qua hóa đơn VNPay
+ * (`InStayVnpayServiceOrderService`).
  */
 @Injectable()
 export class InStayServiceOrderInvoiceService {
@@ -160,7 +134,6 @@ export class InStayServiceOrderInvoiceService {
     private readonly serviceRequestRepo: Repository<ServiceRequest>,
     private readonly staffAvailabilityService: StaffAvailabilityService,
     private readonly inStayCompensationService: InStayPromotionBalanceCompensationService,
-    private readonly dataSource: DataSource,
   ) {}
 
   private async assertActorCanPurchaseServiceForBooking(
@@ -251,7 +224,6 @@ export class InStayServiceOrderInvoiceService {
   private async loadUsableServiceBenefitAccounts(
     em: EntityManager,
     booking: Booking,
-    lockForWrite = false,
   ): Promise<BookingBenefitAccount[]> {
     let userBookingIds: string[] = [String(booking.id)];
     if (booking.userId) {
@@ -279,7 +251,6 @@ export class InStayServiceOrderInvoiceService {
             hotelId: String(booking.hotelId),
             status: BenefitAccountStatus.APPROVED,
           },
-          ...(lockForWrite ? { lock: { mode: 'pessimistic_write' as const } } : {}),
           order: { id: 'ASC' },
         })) || [];
     } catch {
@@ -442,7 +413,7 @@ export class InStayServiceOrderInvoiceService {
         },
       })) || [];
 
-    const usableAccounts = await this.loadUsableServiceBenefitAccounts(em, booking, false);
+    const usableAccounts = await this.loadUsableServiceBenefitAccounts(em, booking);
     const customerAvailableServiceBalance = usableAccounts.reduce(
       (s, a) => s + Math.max(0, Math.round(Number(a.availableAmount || 0))),
       0,
@@ -681,7 +652,7 @@ export class InStayServiceOrderInvoiceService {
       grossAmount - directPromotionDiscountAmount,
     );
 
-    const usableAccounts = await this.loadUsableServiceBenefitAccounts(em, booking, false);
+    const usableAccounts = await this.loadUsableServiceBenefitAccounts(em, booking);
     const availableCustomerServiceBalance = usableAccounts.reduce(
       (s, a) => s + Math.max(0, Math.round(Number(a.availableAmount || 0))),
       0,
@@ -740,208 +711,5 @@ export class InStayServiceOrderInvoiceService {
 
     const { preview } = await this.buildServiceInvoiceComputation(em, booking, input);
     return preview;
-  }
-
-  async createAndPayInStayServiceInvoice(
-    bookingId: string,
-    input: CreateInStayServiceInvoiceInput,
-    actor: { id: string; role: string },
-  ): Promise<InStayServiceInvoiceCreatedResult> {
-    return await this.dataSource.transaction(async (em) => {
-      const booking = await em.findOne(Booking, {
-        where: { id: String(bookingId) },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!booking) {
-        throw new NotFoundException(`Không tìm thấy đơn đặt phòng #${bookingId}`);
-      }
-
-      await this.assertActorCanPurchaseServiceForBooking(em, booking, actor);
-      await this.assertBookingIsPaidAndActiveForInStayPurchase(em, booking);
-
-      const { preview, activeSnapshot } = await this.buildServiceInvoiceComputation(
-        em,
-        booking,
-        input,
-      );
-
-      // Khóa & trừ ngân sách chương trình giảm giá dịch vụ ngay khi xuất hóa đơn
-      if (preview.appliedCampaign && preview.directPromotionDiscountAmount > 0) {
-        const lockedCamp = await em.findOne(PromotionCampaign, {
-          where: { id: preview.appliedCampaign.campaignId },
-          lock: { mode: 'pessimistic_write' },
-        });
-        if (!lockedCamp || lockedCamp.status !== PromotionCampaignStatus.ACTIVE) {
-          throw new ConflictException(
-            'Chương trình giảm giá dịch vụ vừa kết thúc hoặc tạm dừng, vui lòng kiểm tra lại giá hóa đơn.',
-          );
-        }
-        if (!hasRemainingCampaignBudget(lockedCamp, preview.directPromotionDiscountAmount)) {
-          throw new ConflictException(
-            'PROMO_BUDGET_EXHAUSTED: Ngân sách hoặc số lượt áp dụng của chương trình giảm giá dịch vụ vừa hết.',
-          );
-        }
-        lockedCamp.budgetConsumed =
-          Number(lockedCamp.budgetConsumed || 0) + preview.directPromotionDiscountAmount;
-        lockedCamp.redemptionsCount = Number(lockedCamp.redemptionsCount || 0) + 1;
-        await em.save(PromotionCampaign, lockedCamp);
-      }
-
-      if (activeSnapshot && preview.tierFreeUnitsApplied > 0) {
-        activeSnapshot.quotaUsed =
-          Math.max(0, Number(activeSnapshot.quotaUsed || 0)) + preview.tierFreeUnitsApplied;
-        if (typeof em.getRepository === 'function') {
-          const snapRepo = em.getRepository(BookingServiceSnapshot);
-          if (snapRepo && typeof snapRepo.save === 'function') {
-            await snapRepo.save(activeSnapshot);
-          }
-        }
-      }
-
-      const invoiceMoment = input.invoiceCreatedAt
-        ? new Date(input.invoiceCreatedAt)
-        : new Date();
-      const scheduledMoment = input.scheduledAt ? new Date(input.scheduledAt) : invoiceMoment;
-      const invoiceCode = `SVC-INV-${booking.bookingCode}-${Date.now().toString().slice(-6)}`;
-
-      const noteSegments: string[] = [];
-      if (input.note && input.note.trim()) noteSegments.push(input.note.trim());
-      noteSegments.push(`[Hóa đơn DV ${invoiceCode}]`);
-      if (preview.tierFreeUnitsApplied > 0) {
-        noteSegments.push(
-          `[Trừ ${preview.tierFreeUnitsApplied} ${preview.unit} miễn phí theo hạng phòng]`,
-        );
-      }
-      if (preview.appliedCampaign && preview.directPromotionDiscountAmount > 0) {
-        noteSegments.push(
-          `[Giảm ngay KM ${preview.appliedCampaign.campaignCode}: -${preview.directPromotionDiscountAmount.toLocaleString('vi-VN')}đ]`,
-        );
-      }
-
-      const receiptRef =
-        input.paymentReference?.trim() ||
-        (preview.finalPayableAmount === 0
-          ? `PAID_BY_PROMO_BALANCE_${invoiceCode}`
-          : `PAID_${invoiceCode}`);
-      noteSegments.push(`[Chứng từ: ${receiptRef}]`);
-
-      const queryBookingId = /^\d+$/.test(String(booking.id))
-        ? Number(booking.id)
-        : (String(booking.id) as unknown as number);
-
-      const reqEntityData: Partial<ServiceRequest> = {
-        bookingId: queryBookingId,
-        serviceId: Number(preview.serviceId),
-        serviceName: preview.serviceName,
-        unitPrice: preview.payableQuantity <= 0 ? 0 : preview.unitPrice,
-        quantity: preview.requestedQuantity,
-        originalPriceSnapshot: preview.grossAmount,
-        totalPrice: preview.amountAfterDirectPromotion,
-        appliedCampaignId: preview.appliedCampaign
-          ? preview.appliedCampaign.campaignId
-          : null,
-        campaignVersion: preview.appliedCampaign
-          ? preview.appliedCampaign.campaignVersion
-          : null,
-        note: noteSegments.join(' '),
-        scheduledAt: scheduledMoment,
-        slaDueAt: new Date(scheduledMoment.getTime() + 30 * 60 * 1000),
-        isSlaBreahed: false,
-        status: ServiceRequestStatus.CONFIRMED,
-        confirmedAt: invoiceMoment,
-        createdAt: invoiceMoment,
-      };
-
-      let savedReq: ServiceRequest;
-      if (typeof em.getRepository === 'function') {
-        const srRepo = em.getRepository(ServiceRequest);
-        if (srRepo && typeof srRepo.create === 'function' && typeof srRepo.save === 'function') {
-          savedReq = await srRepo.save(srRepo.create(reqEntityData));
-        } else {
-          savedReq = (await em.save(
-            ServiceRequest,
-            em.create(ServiceRequest, reqEntityData),
-          )) as ServiceRequest;
-        }
-      } else {
-        savedReq = (await em.save(
-          ServiceRequest,
-          em.create(ServiceRequest, reqEntityData),
-        )) as ServiceRequest;
-      }
-
-      // Nếu khách chọn cấn trừ thêm từ số dư ưu đãi khả dụng tại khách sạn (sau khi đã áp KM trực tiếp theo QT09)
-      let actualBalanceUsed = 0;
-      if (Boolean(input.useBenefitBalance) && preview.amountAfterDirectPromotion > 0) {
-        const lockedAccounts = await this.loadUsableServiceBenefitAccounts(
-          em,
-          booking,
-          true,
-        );
-        let leftToCover = preview.amountAfterDirectPromotion;
-        for (const acc of lockedAccounts) {
-          if (leftToCover <= 0) break;
-          const avail = Math.max(0, Math.round(Number(acc.availableAmount || 0)));
-          if (avail <= 0) continue;
-          const deduct = Math.min(avail, leftToCover);
-
-          acc.redeemedAmount = Math.round(Number(acc.redeemedAmount || 0)) + deduct;
-          acc.availableAmount = avail - deduct;
-          if (acc.availableAmount === 0 && Number(acc.availableQuota || 0) === 0) {
-            acc.status = BenefitAccountStatus.SETTLED;
-          }
-          acc.version = Number(acc.version || 1) + 1;
-          await em.save(BookingBenefitAccount, acc);
-
-          await em.save(
-            BookingBenefitLedger,
-            em.create(BookingBenefitLedger, {
-              accountId: acc.id,
-              bookingId: String(booking.id),
-              hotelId: String(booking.hotelId),
-              campaignId: acc.campaignId,
-              serviceRequestId: String(savedReq.id),
-              entryType: BenefitLedgerEntryType.REDEEM,
-              amountDelta: -deduct,
-              balanceAfter: acc.availableAmount,
-              quotaDelta: 0,
-              quotaAfter: Number(acc.availableQuota || 0),
-              performedBy: actor?.id || null,
-              idempotencyKey: `instay_svc_inv:${invoiceCode}:acc:${acc.id}`,
-              reason: `Thanh toán hóa đơn dịch vụ "${preview.serviceName}" (${invoiceCode}) từ số dư ưu đãi`,
-              metadata: {
-                invoiceCode,
-                serviceId: preview.serviceId,
-                serviceName: preview.serviceName,
-                directPromotionDiscountAmount: preview.directPromotionDiscountAmount,
-              },
-            }),
-          );
-
-          actualBalanceUsed += deduct;
-          leftToCover -= deduct;
-        }
-      }
-
-      const finalPayableAmount = Math.max(
-        0,
-        preview.amountAfterDirectPromotion - actualBalanceUsed,
-      );
-      const remainingCustomerServiceBalance = Math.max(
-        0,
-        preview.availableCustomerServiceBalance - actualBalanceUsed,
-      );
-
-      return {
-        ...preview,
-        benefitBalanceApplied: actualBalanceUsed,
-        finalPayableAmount,
-        invoiceCode,
-        serviceRequestId: Number(savedReq.id || 0),
-        paymentStatus: 'PAID_IMMEDIATELY',
-        remainingCustomerServiceBalance,
-        createdAt: invoiceMoment.toISOString(),
-      };
-    });
   }
 }

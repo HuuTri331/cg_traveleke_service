@@ -89,6 +89,8 @@ import { ShiftsModule } from './shifts/shifts.module';
 import { ApprovalsModule } from './approvals/approvals.module';
 import { StaffAvailabilityModule } from './staff-availability/staff-availability.module';
 import { BookingAssignmentModule } from './booking-assignment/booking-assignment.module';
+import { ExtraGuestSurchargeModule } from './extra-guest-surcharge/extra-guest-surcharge.module';
+import { LargeOrderSupportModule } from './large-order-support/large-order-support.module';
 import { BookingPresenceModule } from './booking-presence/booking-presence.module';
 import { BookingCoverageModule } from './booking-coverage/booking-coverage.module';
 import { GuestWorkModule } from './guest-work/guest-work.module';
@@ -176,6 +178,8 @@ import { BookingNotificationsModule } from './booking-notifications/notification
     ApprovalsModule,
     StaffAvailabilityModule,
     BookingAssignmentModule,
+    LargeOrderSupportModule,
+    ExtraGuestSurchargeModule,
     BookingPresenceModule,
     BookingCoverageModule,
     GuestWorkModule,

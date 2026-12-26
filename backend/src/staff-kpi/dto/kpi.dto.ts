@@ -50,41 +50,6 @@ export class UpdateStaffReviewDto {
   reason!: string;
 }
 
-export class RequestKpiAdjustmentDto {
-  @IsString()
-  @IsNotEmpty()
-  staffUserId!: string;
-
-  @IsString()
-  @IsNotEmpty()
-  periodKey!: string;
-
-  @IsString()
-  @IsNotEmpty()
-  metricCode!: string;
-
-  @IsNumber()
-  delta!: number;
-
-  @IsString()
-  @IsNotEmpty()
-  reason!: string;
-
-  @IsString()
-  @IsOptional()
-  evidenceRef?: string;
-}
-
-export class DecideKpiAdjustmentDto {
-  @IsString()
-  @IsNotEmpty()
-  decision!: 'APPROVE' | 'REJECT';
-
-  @IsString()
-  @IsOptional()
-  reviewNote?: string;
-}
-
 export class RecalculateKpiDto {
   @IsString()
   @IsOptional()

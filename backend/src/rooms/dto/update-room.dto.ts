@@ -82,6 +82,13 @@ export class UpdateRoomDto {
 
   @IsOptional()
   @Type(() => Number)
+  @IsInt({ message: 'Tổng số người tối đa của phòng (maxGuests) phải là số nguyên' })
+  @Min(1, { message: 'Tổng số người tối đa của phòng phải từ 1 người trở lên' })
+  @Max(100, { message: 'Tổng số người tối đa của phòng không được vượt quá 100 người' })
+  maxGuests?: number;
+
+  @IsOptional()
+  @Type(() => Number)
   @IsInt({ message: 'Tổng số phòng loại này (totalRooms) phải là số nguyên' })
   @Min(1, { message: 'Tổng số phòng loại này phải từ 1 phòng trở lên' })
   totalRooms?: number;

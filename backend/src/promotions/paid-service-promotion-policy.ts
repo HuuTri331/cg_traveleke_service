@@ -1,6 +1,27 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import { PromotionCampaign } from './entities/promotion-campaign.entity';
+import { PromotionCampaign, PromotionDiscountType } from './entities/promotion-campaign.entity';
 import { computeServiceItemPricing } from './promotion-engine';
+
+/** Giảm giá dịch vụ trả phí chỉ theo phần trăm và phải thấp hơn 50%. */
+export const SERVICE_MAX_PERCENT_EXCLUSIVE = 50;
+
+export function assertServiceDiscountAllowed(
+  discountType: PromotionDiscountType,
+  discountValue: number,
+): void {
+  if (discountType !== PromotionDiscountType.PERCENT) {
+    throw new BadRequestException('Chương trình giảm giá dịch vụ trả phí chỉ giảm theo phần trăm (%).');
+  }
+  if (
+    !Number.isFinite(discountValue) ||
+    discountValue < 1 ||
+    discountValue >= SERVICE_MAX_PERCENT_EXCLUSIVE
+  ) {
+    throw new BadRequestException(
+      `Mức giảm giá dịch vụ trả phí phải từ 1% và thấp hơn ${SERVICE_MAX_PERCENT_EXCLUSIVE}%.`,
+    );
+  }
+}
 
 export interface PromotionCatalogServiceCandidate {
   id: string | number;

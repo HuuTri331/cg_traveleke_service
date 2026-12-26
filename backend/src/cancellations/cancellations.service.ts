@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
@@ -23,6 +24,12 @@ import {
   UnpaidOrderCancellationService,
 } from './services/unpaid-order-cancellation.service';
 import { PaidBookingCancellationService } from './services/paid-booking-cancellation.service';
+import { RefundOrderService } from '../payments/services/refund-order.service';
+import {
+  loadCancellationRefundDetails,
+  type CancellationRefundDetails,
+} from './cancellation-refund-details';
+import { ConfirmRefundOutcomeDto } from './dto/confirm-refund-outcome.dto';
 
 /**
  * CancellationsService đóng vai trò điều phối (router) và truy vấn danh sách,
@@ -52,6 +59,8 @@ export class CancellationsService {
     unpaidOrderCancellationService?: UnpaidOrderCancellationService,
     @Optional()
     paidBookingCancellationService?: PaidBookingCancellationService,
+    @Optional()
+    private readonly refundOrderService?: RefundOrderService,
   ) {
     this.unpaidFlow =
       unpaidOrderCancellationService ??
@@ -70,7 +79,6 @@ export class CancellationsService {
       new PaidBookingCancellationService(
         this.requestRepo,
         this.bookingRepo,
-        this.paymentRepo,
         this.dataSource,
         this.inventoryService,
         this.outboxService,
@@ -121,6 +129,45 @@ export class CancellationsService {
       dto,
       user,
     );
+  }
+
+  /** Bảng tiền hoàn của từng vé trước khi khách gửi yêu cầu. */
+  async previewPaidBooking(bookingId: string, user: User) {
+    return this.paidFlow.previewPaidBookingCancellation(bookingId, user);
+  }
+
+  /**
+   * Lễ tân phụ trách / Quản lý chốt kết quả hoàn tiền sau khi tra cứu trên cổng VNPay
+   * (dùng khi VNPay không trả kết quả tự động). Thao tác này không tự chuyển tiền.
+   */
+  async confirmRefundOutcome(requestId: string, dto: ConfirmRefundOutcomeDto, user: User) {
+    if (!this.refundOrderService) {
+      throw new ServiceUnavailableException('Chưa cấu hình bộ xử lý hoàn tiền.');
+    }
+    const request = await this.requestRepo.findOne({ where: { id: requestId } });
+    if (!request) throw new NotFoundException('Không tìm thấy yêu cầu hủy.');
+    const booking = await this.bookingRepo.findOne({ where: { id: request.bookingId } });
+    if (!booking) throw new NotFoundException('Không tìm thấy đơn đặt phòng liên quan.');
+    await this.bookingAccessService.assertCanReviewAssignedBookingCancellation(
+      booking,
+      user,
+      this.dataSource,
+    );
+    const order = await this.refundOrderService.confirmByStaff({
+      requestId: String(request.id),
+      refundOrderId: dto.refundOrderId,
+      outcome: dto.outcome,
+      providerRef: dto.providerRef,
+      note: dto.note,
+      staffId: String(user.id),
+    });
+    return {
+      message:
+        dto.outcome === 'RECEIVED'
+          ? 'Đã ghi nhận tiền về tài khoản khách và gửi email thông báo.'
+          : 'Đã đưa lệnh hoàn vào hàng đợi gửi lại sang VNPay.',
+      data: order,
+    };
   }
 
   /**
@@ -281,6 +328,8 @@ export class CancellationsService {
           r.requested_by AS requestedBy,
           u_req.full_name AS requestedByName,
           r.requester_type AS requesterType,
+          r.scope AS scope,
+          r.room_incident_id AS roomIncidentId,
           r.reason AS reason,
           r.status AS status,
           r.reviewed_by AS reviewedBy,
@@ -316,15 +365,23 @@ export class CancellationsService {
         params,
       );
 
-      return (Array.isArray(rows) ? rows : []).map(
-        (row: Record<string, unknown>) => ({
+      const list: Record<string, unknown>[] = Array.isArray(rows) ? rows : [];
+      const details = await loadCancellationRefundDetails(
+        this.dataSource,
+        list.map((row) => ({ id: String(row.id), bookingId: String(row.bookingId) })),
+        { includeInternalError: user.role !== 'CUSTOMER' },
+      );
+      return list.map(
+        (row) => ({
           ...row,
+          ...(details.get(String(row.id)) as CancellationRefundDetails),
           id: String(row.id),
           bookingId: String(row.bookingId),
           hotelId: row.hotelId ? String(row.hotelId) : undefined,
           handledBy: row.handledBy ? String(row.handledBy) : null,
           activeDelegateId: row.activeDelegateId ? String(row.activeDelegateId) : null,
           requestedBy: String(row.requestedBy),
+          roomIncidentId: row.roomIncidentId ? String(row.roomIncidentId) : null,
           reviewedBy: row.reviewedBy ? String(row.reviewedBy) : null,
           isUnpaidOrder: !Boolean(Number(row.hasPaidTransaction || 0)),
         }),
@@ -363,6 +420,9 @@ export class CancellationsService {
       await this.bookingAccessService.assertCanView(booking, user);
     }
 
-    return request;
+    const details = await loadCancellationRefundDetails(this.dataSource, [
+      { id: String(request.id), bookingId: String(request.bookingId) },
+    ], { includeInternalError: user.role !== 'CUSTOMER' });
+    return { ...request, ...details.get(String(request.id)) };
   }
 }

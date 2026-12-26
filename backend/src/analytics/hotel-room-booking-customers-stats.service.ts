@@ -10,6 +10,7 @@ import {
   AccessibleStatisticsHotelItem,
   HotelMonthlyStatisticsService,
 } from './hotel-monthly-statistics.service';
+import { loadPaidSurchargeByBooking } from './paid-extra-guest-surcharges';
 
 const DEFAULT_HOTEL_TZ = 'Asia/Ho_Chi_Minh';
 
@@ -39,12 +40,18 @@ export interface MonthlyUniqueBookingCustomerRow {
   phone: string | null;
   countedAsUniqueCustomer: 1;
   bookingsCountInMonth: number;
+  /** Trong đó, số đơn khách không đến nhận phòng */
+  noShowBookingsCount: number;
   totalRoomsBooked: number;
   distinctRoomTypesCount: number;
   roomTypeNames: string[];
-  firstBookedAt: string;
-  latestBookedAt: string;
+  /** Ngày trả phòng; khách không đến thì là ngày trả phòng ghi trên vé */
+  firstEndedAt: string;
+  latestEndedAt: string;
+  /** Đã gồm phụ thu khách ở thêm mà khách đã trả */
   totalBookedValueVnd: number;
+  /** Phần phụ thu khách ở thêm nằm trong totalBookedValueVnd */
+  surchargeVnd: number;
   alsoBookedInOtherMonth: boolean;
 }
 
@@ -57,6 +64,8 @@ export interface SingleMonthBookingCustomersStats {
   daysInMonth: number;
   totalUniqueBookingCustomers: number;
   totalValidBookingsCount: number;
+  checkedOutBookingsCount: number;
+  noShowBookingsCount: number;
   totalRoomsBookedCount: number;
   singleBookingSingleTypeCustomersCount: number;
   multiTypeOrRepeatCustomersCount: number;
@@ -130,12 +139,13 @@ function computeMonthBoundaries(year: number, month: number) {
  * - Quy tắc nghiệp vụ cốt lõi:
  *   1) Trong cùng 1 tháng: Dù khách hàng A đặt thuê 1 lần 1 phòng, đặt 3–4 loại phòng khác nhau trong cùng đơn,
  *      hay đặt thuê 3–4 lần (nhiều hóa đơn) trong tháng đó thì cũng CHỈ GHI NHẬN DUY NHẤT = 1 khách hàng.
- *   2) Tách biệt ranh giới tháng tuyệt đối:
- *      - Nếu Tháng 11 khách hàng A không đặt thuê phòng nào mà sang Tháng 12 mới đặt -> Tháng 11 = 0 cho A, Tháng 12 = 1 cho A.
- *      - Nếu Tháng 11 khách hàng B đặt 3–4 loại phòng mà sang Tháng 12 không đặt -> Tháng 11 = 1 cho B, Tháng 12 = 0 cho B.
- *   3) Chỉ ghi nhận từ các đơn đặt thuê phòng hợp lệ đã thanh toán và không bị hủy/từ chối
- *      (loại trừ đơn nháp chưa thanh toán `PAYMENT_PENDING`, hết hạn `PAYMENT_EXPIRED`, lỗi `PAYMENT_FAILED`,
- *      hoặc đơn đã hủy `CANCELLED` / `REJECTED`).
+ *   2) Đơn được xếp vào tháng khách TRẢ PHÒNG, không phải tháng đặt: đặt tháng 11, trả phòng tháng 12 thì thuộc tháng 12.
+ *      Khách không đến thì lấy ngày trả phòng ghi trên vé. Mỗi tháng đếm riêng, tháng nào không có đơn kết thúc thì = 0.
+ *   3) Chỉ tính đơn đã thanh toán, không bị hoàn hết tiền, và đã kết thúc theo một trong hai cách:
+ *      - khách đã làm thủ tục trả phòng (`COMPLETED`), hoặc
+ *      - khách không đến nhận phòng, cũng không hủy vé, và kỳ lưu trú đã qua.
+ *      Đơn chưa nhận phòng, đang ở, đã hủy, hết hạn hoặc lỗi thanh toán đều không tính.
+ *      Khách không đến vẫn có ở đây nhưng không có trong biểu đồ khách hoàn tất lưu trú.
  *   4) Phân quyền nghiêm ngặt: Chỉ ADMIN và Chủ / Quản lý khách sạn (`MANAGER`/`QUAN_LY`/`OWNER`/`CHU_KHACH_SAN`) được xem;
  *      Nhân viên lễ tân bị chặn 403 Forbidden.
  */
@@ -209,8 +219,8 @@ export class HotelRoomBookingCustomersStatsService {
     const prevYear = targetMonth === 1 ? targetYear - 1 : targetYear;
 
     const [currentRaw, previousRaw] = await Promise.all([
-      this.computeSingleMonthUniqueBookingCustomers(hotelId, targetYear, targetMonth),
-      this.computeSingleMonthUniqueBookingCustomers(hotelId, prevYear, prevMonth),
+      this.computeSingleMonthUniqueBookingCustomers(hotelId, targetYear, targetMonth, now),
+      this.computeSingleMonthUniqueBookingCustomers(hotelId, prevYear, prevMonth, now),
     ]);
 
     const currentKeys = new Set(currentRaw.customers.map((c) => c.customerKey));
@@ -272,106 +282,66 @@ export class HotelRoomBookingCustomersStatsService {
     hotelId: string,
     year: number,
     month: number,
+    now: Date,
   ): Promise<SingleMonthBookingCustomersStats> {
     const bounds = computeMonthBoundaries(year, month);
     const { monthStartAt, monthEndExclusiveAt, daysInMonth, yearPrefix } = bounds;
     const pad2 = (v: number) => String(v).padStart(2, '0');
 
-    // Truy vấn các đơn đặt thuê phòng hợp lệ (đã thanh toán, không bị hủy/từ chối) phát sinh đúng trong tháng
-    const bookingRows = (await this.dataSource
-      .query(
-        `SELECT
-           b.id AS bookingId,
-           b.booking_code AS bookingCode,
-           b.user_id AS userId,
-           u.full_name AS userFullName,
-           u.email AS userEmail,
-           u.phone AS userPhone,
-           b.contact_name AS contactName,
-           b.contact_email AS contactEmail,
-           b.contact_phone AS contactPhone,
-           b.requested_room_count AS requestedRoomCount,
-           b.estimated_total AS estimatedTotal,
-           b.status AS status,
-           b.created_at AS createdAt,
-           EXISTS (
-             SELECT 1 FROM payment_transactions pt
-             WHERE pt.booking_id = b.id
-               AND pt.status IN ('PAID', 'PAID_REQUIRES_REVIEW')
-           ) AS hasPaidTx
-         FROM bookings b
-         LEFT JOIN users u ON u.id = b.user_id
-         WHERE b.hotel_id = ?
-           AND b.created_at >= ?
-           AND b.created_at < ?
-           AND b.status NOT IN ('CANCELLED', 'REJECTED', 'PAYMENT_PENDING', 'PAYMENT_EXPIRED', 'PAYMENT_FAILED', 'PAYMENT_REVIEW')
-           AND (
-             b.status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'NO_SHOW', 'CLOSED_NO_SHOW')
-             OR (
-               b.status = 'PENDING'
-               AND EXISTS (
-                 SELECT 1 FROM payment_transactions pt2
-                 WHERE pt2.booking_id = b.id
-                   AND pt2.status IN ('PAID', 'PAID_REQUIRES_REVIEW')
-               )
-             )
+    const qualifiedBookings: Array<Record<string, unknown>> = await this.dataSource.query(
+      `SELECT
+         b.id AS bookingId,
+         b.user_id AS userId,
+         u.full_name AS userFullName,
+         u.email AS userEmail,
+         u.phone AS userPhone,
+         b.contact_name AS contactName,
+         b.contact_email AS contactEmail,
+         b.contact_phone AS contactPhone,
+         b.requested_room_count AS requestedRoomCount,
+         b.estimated_total AS estimatedTotal,
+         b.status AS status,
+         COALESCE(b.actual_check_out_at, b.check_out_at) AS endedAt
+       FROM bookings b
+       LEFT JOIN users u ON u.id = b.user_id
+       WHERE b.hotel_id = ?
+         AND COALESCE(b.actual_check_out_at, b.check_out_at) >= ?
+         AND COALESCE(b.actual_check_out_at, b.check_out_at) < ?
+         AND (
+           b.status IN ('COMPLETED', 'CLOSED_NO_SHOW')
+           -- Khách không đến nhưng hệ thống chưa kịp chuyển đơn sang CLOSED_NO_SHOW
+           OR (
+             b.status IN ('PENDING', 'CONFIRMED', 'NO_SHOW')
+             AND b.actual_check_in_at IS NULL
+             AND b.check_out_at <= ?
            )
-         ORDER BY b.created_at ASC, b.id ASC`,
-        [hotelId, monthStartAt, monthEndExclusiveAt],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
-
-    // Lọc chặt lần 2 trên tầng ứng dụng để đảm bảo không lọt bất kỳ đơn nào ngoài biên tháng hoặc trạng thái không hợp lệ
-    const qualifiedBookings: Array<Record<string, unknown>> = [];
-    for (const row of bookingRows) {
-      const status = String(row.status || '').toUpperCase();
-      if (
-        status === 'CANCELLED' ||
-        status === 'REJECTED' ||
-        status === 'PAYMENT_PENDING' ||
-        status === 'PAYMENT_EXPIRED' ||
-        status === 'PAYMENT_FAILED' ||
-        status === 'PAYMENT_REVIEW'
-      ) {
-        continue;
-      }
-      if (status === 'PENDING' && !Boolean(Number(row.hasPaidTx))) {
-        continue;
-      }
-
-      const createdAt = new Date(row.createdAt as string | Date);
-      if (
-        Number.isNaN(createdAt.getTime()) ||
-        createdAt.getTime() < monthStartAt.getTime() ||
-        createdAt.getTime() >= monthEndExclusiveAt.getTime()
-      ) {
-        continue;
-      }
-      const localDate = toLocalHotelDate(createdAt, DEFAULT_HOTEL_TZ);
-      if (!localDate.startsWith(yearPrefix)) {
-        continue;
-      }
-
-      qualifiedBookings.push(row);
-    }
+         )
+         AND EXISTS (
+           SELECT 1 FROM payment_transactions pt
+           WHERE pt.booking_id = b.id
+             AND pt.status = 'PAID'
+             AND COALESCE(pt.refund_amount, 0) < pt.amount
+         )
+       ORDER BY endedAt ASC, b.id ASC`,
+      [hotelId, monthStartAt, monthEndExclusiveAt, now],
+    );
 
     const bookingIds = qualifiedBookings.map((r) => String(r.bookingId));
+    const surchargeByBooking = await loadPaidSurchargeByBooking(this.dataSource, hotelId);
     let bookingRoomRows: Array<Record<string, unknown>> = [];
     if (bookingIds.length > 0) {
       const ph = bookingIds.map(() => '?').join(',');
-      bookingRoomRows = (await this.dataSource
-        .query(
-          `SELECT
-             br.booking_id AS bookingId,
-             br.room_id AS roomId,
-             COALESCE(r.name, CONCAT('Loại phòng #', br.room_id)) AS roomName,
-             br.quantity AS quantity
-           FROM booking_rooms br
-           LEFT JOIN rooms r ON r.id = br.room_id
-           WHERE br.booking_id IN (${ph})`,
-          bookingIds,
-        )
-        .catch(() => [])) as Array<Record<string, unknown>>;
+      bookingRoomRows = await this.dataSource.query(
+        `SELECT
+           br.booking_id AS bookingId,
+           br.room_id AS roomId,
+           r.name AS roomName,
+           br.quantity AS quantity
+         FROM booking_rooms br
+         LEFT JOIN rooms r ON r.id = br.room_id
+         WHERE br.booking_id IN (${ph}) AND br.quantity > 0`,
+        bookingIds,
+      );
     }
 
     const roomsByBookingId = new Map<
@@ -397,19 +367,22 @@ export class HotelRoomBookingCustomersStatsService {
       email: string;
       phone: string | null;
       bookingIds: Set<string>;
+      noShowBookingsCount: number;
       totalRoomsBooked: number;
       roomTypeIds: Set<string>;
       roomTypeNames: Set<string>;
-      firstBookedAt: Date;
-      latestBookedAt: Date;
-      firstBookedLocalDate: string;
+      firstEndedAt: Date;
+      latestEndedAt: Date;
+      firstEndedLocalDate: string;
       totalBookedValueVnd: number;
+      surchargeVnd: number;
     }
 
     const customerMap = new Map<string, CustomerBucket>();
     const dailyBookingsCount = new Map<string, number>();
     const dailyRoomsBookedCount = new Map<string, number>();
     let totalValidBookingsCount = 0;
+    let noShowBookingsCount = 0;
     let totalRoomsBookedCount = 0;
 
     for (const bRow of qualifiedBookings) {
@@ -421,8 +394,8 @@ export class HotelRoomBookingCustomersStatsService {
         continue;
       }
 
-      const createdAt = new Date(bRow.createdAt as string | Date);
-      const bookedLocalDate = toLocalHotelDate(createdAt, DEFAULT_HOTEL_TZ);
+      const endedAt = new Date(bRow.endedAt as string | Date);
+      const endedLocalDate = toLocalHotelDate(endedAt, DEFAULT_HOTEL_TZ);
 
       const uid =
         bRow.userId !== null && bRow.userId !== undefined && String(bRow.userId).trim() !== ''
@@ -445,16 +418,18 @@ export class HotelRoomBookingCustomersStatsService {
         orderRoomsQty = Math.max(1, fallbackRoomCount);
       }
 
+      const isNoShow = bRow.status !== 'COMPLETED';
       totalValidBookingsCount += 1;
+      if (isNoShow) noShowBookingsCount += 1;
       totalRoomsBookedCount += orderRoomsQty;
 
       dailyBookingsCount.set(
-        bookedLocalDate,
-        (dailyBookingsCount.get(bookedLocalDate) || 0) + 1,
+        endedLocalDate,
+        (dailyBookingsCount.get(endedLocalDate) || 0) + 1,
       );
       dailyRoomsBookedCount.set(
-        bookedLocalDate,
-        (dailyRoomsBookedCount.get(bookedLocalDate) || 0) + orderRoomsQty,
+        endedLocalDate,
+        (dailyRoomsBookedCount.get(endedLocalDate) || 0) + orderRoomsQty,
       );
 
       let bucket = customerMap.get(customerKey);
@@ -471,20 +446,26 @@ export class HotelRoomBookingCustomersStatsService {
               ? String(bRow.userPhone || bRow.contactPhone).trim()
               : null,
           bookingIds: new Set<string>(),
+          noShowBookingsCount: 0,
           totalRoomsBooked: 0,
           roomTypeIds: new Set<string>(),
           roomTypeNames: new Set<string>(),
-          firstBookedAt: createdAt,
-          latestBookedAt: createdAt,
-          firstBookedLocalDate: bookedLocalDate,
+          firstEndedAt: endedAt,
+          latestEndedAt: endedAt,
+          firstEndedLocalDate: endedLocalDate,
           totalBookedValueVnd: 0,
+          surchargeVnd: 0,
         };
         customerMap.set(customerKey, bucket);
       }
 
       bucket.bookingIds.add(bid);
+      if (isNoShow) bucket.noShowBookingsCount += 1;
       bucket.totalRoomsBooked += orderRoomsQty;
-      bucket.totalBookedValueVnd += Math.max(0, Math.round(Number(bRow.estimatedTotal || 0)));
+      const surchargeVnd = surchargeByBooking.get(bid) || 0;
+      bucket.surchargeVnd += surchargeVnd;
+      bucket.totalBookedValueVnd +=
+        Math.max(0, Math.round(Number(bRow.estimatedTotal || 0))) + surchargeVnd;
 
       if (bRooms.length > 0) {
         for (const rm of bRooms) {
@@ -496,12 +477,12 @@ export class HotelRoomBookingCustomersStatsService {
         bucket.roomTypeNames.add('Phòng tiêu chuẩn');
       }
 
-      if (createdAt.getTime() < bucket.firstBookedAt.getTime()) {
-        bucket.firstBookedAt = createdAt;
-        bucket.firstBookedLocalDate = bookedLocalDate;
+      if (endedAt.getTime() < bucket.firstEndedAt.getTime()) {
+        bucket.firstEndedAt = endedAt;
+        bucket.firstEndedLocalDate = endedLocalDate;
       }
-      if (createdAt.getTime() > bucket.latestBookedAt.getTime()) {
-        bucket.latestBookedAt = createdAt;
+      if (endedAt.getTime() > bucket.latestEndedAt.getTime()) {
+        bucket.latestEndedAt = endedAt;
       }
     }
 
@@ -510,7 +491,7 @@ export class HotelRoomBookingCustomersStatsService {
     let singleBookingSingleTypeCustomersCount = 0;
     let multiTypeOrRepeatCustomersCount = 0;
 
-    const firstBookingByDate = new Map<string, number>();
+    const newCustomersByDate = new Map<string, number>();
     const customers: MonthlyUniqueBookingCustomerRow[] = [];
 
     for (const c of customerMap.values()) {
@@ -523,9 +504,9 @@ export class HotelRoomBookingCustomersStatsService {
         multiTypeOrRepeatCustomersCount += 1;
       }
 
-      firstBookingByDate.set(
-        c.firstBookedLocalDate,
-        (firstBookingByDate.get(c.firstBookedLocalDate) || 0) + 1,
+      newCustomersByDate.set(
+        c.firstEndedLocalDate,
+        (newCustomersByDate.get(c.firstEndedLocalDate) || 0) + 1,
       );
 
       customers.push({
@@ -536,18 +517,20 @@ export class HotelRoomBookingCustomersStatsService {
         phone: c.phone,
         countedAsUniqueCustomer: 1,
         bookingsCountInMonth: bookingsCount,
+        noShowBookingsCount: c.noShowBookingsCount,
         totalRoomsBooked: c.totalRoomsBooked,
         distinctRoomTypesCount: distinctTypes,
         roomTypeNames: [...c.roomTypeNames],
-        firstBookedAt: c.firstBookedAt.toISOString(),
-        latestBookedAt: c.latestBookedAt.toISOString(),
+        firstEndedAt: c.firstEndedAt.toISOString(),
+        latestEndedAt: c.latestEndedAt.toISOString(),
         totalBookedValueVnd: c.totalBookedValueVnd,
+        surchargeVnd: c.surchargeVnd,
         alsoBookedInOtherMonth: false,
       });
     }
 
     customers.sort(
-      (a, b) => new Date(b.latestBookedAt).getTime() - new Date(a.latestBookedAt).getTime(),
+      (a, b) => new Date(b.latestEndedAt).getTime() - new Date(a.latestEndedAt).getTime(),
     );
 
     const pct = (part: number) =>
@@ -566,11 +549,11 @@ export class HotelRoomBookingCustomersStatsService {
       },
       {
         key: 'MULTI_TYPE_OR_REPEAT_BOOKINGS',
-        label: 'Khách đặt nhiều loại phòng / đặt 3–4 lần (vẫn tính = 1 khách)',
+        label: 'Khách đặt nhiều phòng hoặc nhiều đơn (vẫn tính = 1 khách)',
         uniqueCustomersCount: multiTypeOrRepeatCustomersCount,
         percentage: pct(multiTypeOrRepeatCustomersCount),
         description:
-          'Khách đặt 3–4 loại phòng khác nhau hoặc đặt nhiều lần trong cùng tháng — vẫn khử trùng ghi nhận = 1 khách.',
+          'Khách đặt từ 2 phòng trở lên hoặc đặt nhiều đơn trong cùng tháng — vẫn chỉ ghi nhận = 1 khách.',
       },
     ];
 
@@ -578,7 +561,7 @@ export class HotelRoomBookingCustomersStatsService {
     let runningUnique = 0;
     for (let d = 1; d <= daysInMonth; d++) {
       const dateStr = `${yearPrefix}-${pad2(d)}`;
-      const newCust = firstBookingByDate.get(dateStr) || 0;
+      const newCust = newCustomersByDate.get(dateStr) || 0;
       runningUnique += newCust;
       dailyTimeline.push({
         date: dateStr,
@@ -600,6 +583,8 @@ export class HotelRoomBookingCustomersStatsService {
       daysInMonth,
       totalUniqueBookingCustomers,
       totalValidBookingsCount,
+      checkedOutBookingsCount: totalValidBookingsCount - noShowBookingsCount,
+      noShowBookingsCount,
       totalRoomsBookedCount,
       singleBookingSingleTypeCustomersCount,
       multiTypeOrRepeatCustomersCount,

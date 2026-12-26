@@ -9,6 +9,8 @@ import {
   AccessibleStatisticsHotelItem,
   HotelMonthlyStatisticsService,
 } from './hotel-monthly-statistics.service';
+import { toLocalHotelDate } from '../promotions/promotion-engine';
+import { PAID_BOOKING_SQL } from './hotel-paid-service-lines';
 
 const DEFAULT_HOTEL_TZ = 'Asia/Ho_Chi_Minh';
 
@@ -18,9 +20,13 @@ export interface RoomTypeRentalItemStat {
   serviceTier: string;
   pricePerNight: number;
   totalPhysicalInventory: number;
-  checkedInRoomsCount: number;
-  lateOrNoShowRoomsCount: number;
+  /** Số phòng được thuê trong tháng, gồm cả phòng khách đặt mà không đến ở */
   totalRentedRoomsCount: number;
+  /** Trong đó: phòng khách đã đặt, không hủy, hết lịch vẫn không đến */
+  noShowRoomsCount: number;
+  /** Phòng đã tới giờ nhận mà khách chưa đến; CHƯA cộng vào tổng */
+  lateRoomsCount: number;
+  /** Số đêm của các phòng đó rơi vào tháng này */
   totalRentedRoomNights: number;
   qualifyingInvoicesCount: number;
   percentageOfTotalRented: number;
@@ -33,11 +39,10 @@ export interface SingleMonthRoomTypeRentalStats {
   monthStartDate: string;
   monthEndInclusiveDate: string;
   totalRentedRoomsCount: number;
-  checkedInRoomsCount: number;
-  lateOrNoShowRoomsCount: number;
+  noShowRoomsCount: number;
+  lateRoomsCount: number;
   totalRentedRoomNights: number;
   qualifyingInvoicesCount: number;
-  excludedFutureUnarrivedInvoicesCount: number;
   roomTypes: RoomTypeRentalItemStat[];
 }
 
@@ -88,22 +93,71 @@ function computeMonthBoundaries(year: number, month: number) {
   };
 }
 
+const EXCLUDED_BOOKING_STATUSES = `'CANCELLED', 'REJECTED', 'PAYMENT_PENDING', 'PAYMENT_EXPIRED', 'PAYMENT_FAILED', 'PAYMENT_REVIEW'`;
+const DAY_MS = 86_400_000;
+
+const dayNumber = (localDate: string) => Date.parse(`${localDate}T00:00:00Z`) / DAY_MS;
+
 /**
- * SERVICE ĐỘC LẬP 100% CHO BIỂU ĐỒ 3:
- * Thống kê số lượng đặt thuê theo từng Loại phòng (Standard, Deluxe, Suite...)
- * cho cả Tháng hiện tại và Tháng trước.
+ * Số đêm của một phòng rơi vào tháng [monthFirstDate, monthLastDate].
  *
- * - Quy tắc nghiệp vụ nghiêm ngặt:
- *   1) ĐÃ QUA THỦ TỤC CHECK-IN: Hóa đơn ở trạng thái `CHECKED_IN` hoặc `COMPLETED`
- *      (hoặc đã có `actual_check_in_at`).
- *   2) ĐÃ ĐẶT & THANH TOÁN, KHÔNG HỦY, ĐÃ QUA GIỜ CHECK-IN NHƯNG KHÁCH TRỄ / NO-SHOW:
- *      Hóa đơn không bị hủy (`NO_SHOW`, `CLOSED_NO_SHOW`, hoặc đơn `CONFIRMED` / `PENDING` đã thanh toán `PAID`
- *      mà không hoàn tiền hủy) VÀ đã tới/qua mốc `check_in_at <= now`.
- *   3) LOẠI TRỪ TUYỆT ĐỐI:
- *      - Đơn đã hủy (`CANCELLED`), bị từ chối (`REJECTED`), hết hạn (`PAYMENT_EXPIRED`),
- *        lỗi thanh toán (`PAYMENT_FAILED`), chờ thanh toán chưa trả tiền (`PAYMENT_PENDING`, `PAYMENT_REVIEW`).
- *      - Đơn đặt & thanh toán thành công NHƯNG chưa tới thời gian làm thủ tục check-in (`check_in_at > now` và chưa check-in).
- * - Phân quyền: Chỉ ADMIN và Chủ / Quản lý khách sạn (`MANAGER` / `QUAN_LY`) của cơ sở đó được xem; Lễ tân bị chặn 403.
+ * Mỗi đêm được tính vào ngày khách thức dậy: đêm 31/12 rạng sáng 01/01 thuộc tháng 1.
+ * Ở 27/12 → 05/01 (9 đêm) thì tháng 12 có 4 đêm, tháng 1 có 5 đêm.
+ *
+ * Trả null khi phòng không ở ngày nào trong tháng. Nhận phòng đúng ngày cuối tháng thì phòng
+ * vẫn thuộc tháng đó với 0 đêm, vì đêm đầu tiên đã sang tháng sau.
+ */
+export function roomNightsInMonth(
+  stay: { checkInAt: Date | string; checkOutAt: Date | string; leftAt?: Date | string | null },
+  monthFirstDate: string,
+  monthLastDate: string,
+): number | null {
+  const start = dayNumber(toLocalHotelDate(stay.checkInAt, DEFAULT_HOTEL_TZ));
+  const bookedEnd = dayNumber(toLocalHotelDate(stay.checkOutAt, DEFAULT_HOTEL_TZ));
+  // Khách trả phòng sớm thì các đêm còn lại đã được mở bán lại, không tính nữa
+  const leftEnd = stay.leftAt ? dayNumber(toLocalHotelDate(stay.leftAt, DEFAULT_HOTEL_TZ)) : bookedEnd;
+  const end = Math.max(start + 1, Math.min(bookedEnd, leftEnd));
+
+  const first = dayNumber(monthFirstDate);
+  const last = dayNumber(monthLastDate);
+  if (start > last || end < first) return null;
+  return Math.min(end, last) - Math.max(start, first - 1);
+}
+
+/**
+ * STAYED: khách đã nhận phòng. NO_SHOW: đã đặt, không hủy, hết lịch vẫn không đến (vẫn là phòng được thuê).
+ * LATE: tới giờ nhận mà khách chưa đến, còn trong lịch nên chưa cộng.
+ */
+type RentedRoomKind = 'STAYED' | 'NO_SHOW' | 'LATE';
+
+function classifyRoom(row: Record<string, unknown>, now: Date): RentedRoomKind | null {
+  if (Number(row.hasArrived)) return 'STAYED';
+  if (!Number(row.isPaid)) return null;
+  const isOver =
+    ['COMPLETED', 'CLOSED_NO_SHOW'].includes(String(row.bookingStatus)) ||
+    new Date(row.checkOutAt as Date | string) <= now;
+  if (isOver) return 'NO_SHOW';
+  const isDue = new Date(row.checkInAt as Date | string) <= now;
+  return isDue && !Number(row.isWaitingRoom) ? 'LATE' : null;
+}
+
+/** Phòng khách không đến được giữ tới hết lịch, trừ khi cả đơn đã trả phòng sớm. */
+function roomLeftAt(row: Record<string, unknown>, kind: RentedRoomKind): Date | string | null {
+  if (kind === 'STAYED') return row.leftAt as Date | string | null;
+  return row.bookingStatus === 'COMPLETED' ? (row.bookingLeftAt as Date | string | null) : null;
+}
+
+/**
+ * BIỂU ĐỒ 3: số phòng và số đêm được thuê theo từng loại phòng, cho tháng đang xem và tháng trước.
+ *
+ *   1) Tính theo TỪNG PHÒNG, không tính theo cả hóa đơn. Phòng được cộng khi khách check-in, hoặc khi đã
+ *      hết lịch trả phòng mà khách không đến: khách đã đặt, không hủy thì hạng phòng vẫn được thuê.
+ *      Hóa đơn 4 phòng mới nhận 301, 302 thì có 2 phòng; 303, 304 khách chưa đến là "đang trễ", chưa cộng.
+ *   2) Kỳ ở nằm qua 2 tháng thì mỗi tháng nhận đúng số đêm của mình (xem roomNightsInMonth).
+ *      Khách trả phòng sớm thì tính tới ngày trả; khách không đến thì tính đủ số đêm đã đặt.
+ *   3) Không tính đơn hủy, bị từ chối, chưa thanh toán, và vé đã hủy hoàn tiền.
+ *   4) Phòng gặp sự cố chỉ được đổi sang phòng cùng hạng nên loại phòng của vé không đổi.
+ * - Phân quyền: chỉ ADMIN và Chủ / Quản lý của khách sạn đó được xem; Lễ tân bị chặn 403.
  */
 @Injectable()
 export class HotelRoomTypeRentalStatsService {
@@ -175,36 +229,22 @@ export class HotelRoomTypeRentalStatsService {
     const prevYear = targetMonth === 1 ? targetYear - 1 : targetYear;
 
     // Nạp danh mục toàn bộ các loại phòng của khách sạn một lần để đồng nhất thứ tự hiển thị ở cả 2 tháng
-    const catalogRooms = (await this.dataSource
-      .query(
-        `SELECT
-           id,
-           name,
-           COALESCE(service_tier, 'STANDARD') AS serviceTier,
-           COALESCE(price_per_night, 0) AS pricePerNight,
-           COALESCE(total_rooms, 1) AS totalRooms
-         FROM rooms
-         WHERE hotel_id = ? AND deleted_at IS NULL
-         ORDER BY price_per_night ASC, id ASC`,
-        [hotelId],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
+    const catalogRooms: Array<Record<string, unknown>> = await this.dataSource.query(
+      `SELECT
+         id,
+         name,
+         COALESCE(service_tier, 'STANDARD') AS serviceTier,
+         COALESCE(price_per_night, 0) AS pricePerNight,
+         COALESCE(total_rooms, 1) AS totalRooms
+       FROM rooms
+       WHERE hotel_id = ? AND deleted_at IS NULL
+       ORDER BY price_per_night ASC, id ASC`,
+      [hotelId],
+    );
 
     const [currentMonthStats, previousMonthStats] = await Promise.all([
-      this.computeSingleMonthRoomTypeRentals(
-        hotelId,
-        catalogRooms,
-        targetYear,
-        targetMonth,
-        now,
-      ),
-      this.computeSingleMonthRoomTypeRentals(
-        hotelId,
-        catalogRooms,
-        prevYear,
-        prevMonth,
-        now,
-      ),
+      this.computeSingleMonthRoomTypeRentals(hotelId, catalogRooms, targetYear, targetMonth, now),
+      this.computeSingleMonthRoomTypeRentals(hotelId, catalogRooms, prevYear, prevMonth, now),
     ]);
 
     return {
@@ -229,222 +269,136 @@ export class HotelRoomTypeRentalStatsService {
     now: Date,
   ): Promise<SingleMonthRoomTypeRentalStats> {
     const bounds = computeMonthBoundaries(year, month);
-    const { monthStartAt, monthEndExclusiveAt } = bounds;
 
-    // Khởi tạo bucket cho mọi loại phòng của khách sạn (kể cả loại phòng có 0 lượt đặt trong tháng)
-    const bucketByRoomId = new Map<
+    const buckets = new Map<
       string,
-      {
-        roomTypeId: string;
-        roomTypeName: string;
-        serviceTier: string;
-        pricePerNight: number;
-        totalPhysicalInventory: number;
-        checkedInRoomsCount: number;
-        lateOrNoShowRoomsCount: number;
-        totalRentedRoomNights: number;
-        invoiceIds: Set<string>;
-      }
+      Pick<
+        RoomTypeRentalItemStat,
+        'roomTypeId' | 'roomTypeName' | 'serviceTier' | 'pricePerNight' | 'totalPhysicalInventory'
+      > & { rooms: number; noShow: number; late: number; nights: number; invoiceIds: Set<string> }
     >();
+    const bucketFor = (roomTypeId: string, info: Record<string, unknown>) => {
+      let bucket = buckets.get(roomTypeId);
+      if (!bucket) {
+        bucket = {
+          roomTypeId,
+          roomTypeName: String(info.name || `Loại phòng #${roomTypeId}`),
+          serviceTier: String(info.serviceTier || 'STANDARD'),
+          pricePerNight: Math.round(Number(info.pricePerNight || 0)),
+          totalPhysicalInventory: Math.max(0, Number(info.totalRooms || 0)),
+          rooms: 0,
+          noShow: 0,
+          late: 0,
+          nights: 0,
+          invoiceIds: new Set<string>(),
+        };
+        buckets.set(roomTypeId, bucket);
+      }
+      return bucket;
+    };
 
-    for (const r of catalogRooms) {
-      const rid = String(r.id);
-      bucketByRoomId.set(rid, {
-        roomTypeId: rid,
-        roomTypeName: String(r.name || `Loại phòng #${rid}`),
-        serviceTier: String(r.serviceTier || 'STANDARD'),
-        pricePerNight: Math.round(Number(r.pricePerNight || 0)),
-        totalPhysicalInventory: Math.max(0, Number(r.totalRooms || 0)),
-        checkedInRoomsCount: 0,
-        lateOrNoShowRoomsCount: 0,
-        totalRentedRoomNights: 0,
-        invoiceIds: new Set<string>(),
-      });
-    }
+    // Mọi loại phòng của khách sạn đều hiện trên biểu đồ, kể cả loại chưa có phòng nào được thuê
+    for (const r of catalogRooms) bucketFor(String(r.id), r);
 
-    // Truy vấn các đơn đặt phòng của khách sạn có mốc lưu trú / nhận phòng nằm trong tháng [monthStartAt, monthEndExclusiveAt)
-    const candidateBookings = (await this.dataSource
-      .query(
+    const stayParams = [hotelId, bounds.monthEndExclusiveAt, bounds.monthStartAt];
+    const [ticketRows, legacyRows]: Array<Array<Record<string, unknown>>> = await Promise.all([
+      this.dataSource.query(
         `SELECT
            b.id AS bookingId,
-           b.status AS status,
            b.check_in_at AS checkInAt,
-           b.actual_check_in_at AS actualCheckInAt,
-           EXISTS (
-             SELECT 1 FROM payment_transactions pt
-             WHERE pt.booking_id = b.id
-               AND pt.status IN ('PAID', 'PAID_REQUIRES_REVIEW')
-           ) AS hasPaidTx,
-           EXISTS (
-             SELECT 1 FROM payment_transactions pt_ref
-             WHERE pt_ref.booking_id = b.id
-               AND pt_ref.status = 'REFUNDED'
-           ) AS hasRefundedTx
-         FROM bookings b
+           b.check_out_at AS checkOutAt,
+           b.status AS bookingStatus,
+           CASE WHEN (${PAID_BOOKING_SQL}) THEN 1 ELSE 0 END AS isPaid,
+           -- Trả phòng cả đơn sẽ đóng luôn vé chưa từng nhận khách, nên vé đã đóng phải có giờ check-in
+           CASE WHEN t.ticket_status = 'CHECKED_IN'
+                  OR (t.ticket_status = 'CHECKED_OUT' AND t.checked_in_at IS NOT NULL)
+                THEN 1 ELSE 0 END AS hasArrived,
+           CASE WHEN t.ticket_status = 'ARRIVED_WAITING_CLEANING' THEN 1 ELSE 0 END AS isWaitingRoom,
+           t.checked_out_at AS leftAt,
+           b.actual_check_out_at AS bookingLeftAt,
+           t.room_type_id AS roomTypeId,
+           1 AS quantity,
+           COALESCE(r.name, t.room_type_name) AS name,
+           r.service_tier AS serviceTier,
+           r.price_per_night AS pricePerNight,
+           r.total_rooms AS totalRooms
+         FROM booking_order_tickets t
+         INNER JOIN bookings b ON b.id = t.booking_id
+         LEFT JOIN rooms r ON r.id = t.room_type_id
          WHERE b.hotel_id = ?
-           AND COALESCE(b.actual_check_in_at, b.check_in_at) >= ?
-           AND COALESCE(b.actual_check_in_at, b.check_in_at) < ?`,
-        [hotelId, monthStartAt, monthEndExclusiveAt],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
+           AND b.check_in_at < ?
+           AND b.check_out_at >= ?
+           AND b.status NOT IN (${EXCLUDED_BOOKING_STATUSES})
+           AND t.ticket_status NOT IN ('CANCELLED', 'PAYMENT_PENDING')`,
+        stayParams,
+      ),
+      // Đơn cũ tạo trước khi có mã vé từng phòng: cả đơn check-in cùng lúc
+      this.dataSource.query(
+        `SELECT
+           b.id AS bookingId,
+           b.check_in_at AS checkInAt,
+           b.check_out_at AS checkOutAt,
+           b.status AS bookingStatus,
+           CASE WHEN (${PAID_BOOKING_SQL}) THEN 1 ELSE 0 END AS isPaid,
+           CASE WHEN b.status IN ('CHECKED_IN', 'COMPLETED') THEN 1 ELSE 0 END AS hasArrived,
+           0 AS isWaitingRoom,
+           b.actual_check_out_at AS leftAt,
+           b.actual_check_out_at AS bookingLeftAt,
+           br.room_id AS roomTypeId,
+           br.quantity AS quantity,
+           r.name AS name,
+           r.service_tier AS serviceTier,
+           COALESCE(r.price_per_night, br.price_per_night) AS pricePerNight,
+           r.total_rooms AS totalRooms
+         FROM bookings b
+         INNER JOIN booking_rooms br ON br.booking_id = b.id
+         LEFT JOIN rooms r ON r.id = br.room_id
+         WHERE b.hotel_id = ?
+           AND b.check_in_at < ?
+           AND b.check_out_at >= ?
+           AND b.status NOT IN (${EXCLUDED_BOOKING_STATUSES})
+           AND NOT EXISTS (SELECT 1 FROM booking_order_tickets t WHERE t.booking_id = b.id)`,
+        stayParams,
+      ),
+    ]);
 
-    const qualifyingBookings = new Map<
-      string,
-      { mode: 'CHECKED_IN_STAGE' | 'LATE_OR_NOSHOW_COMMITTED' }
-    >();
-    let excludedFutureUnarrivedInvoicesCount = 0;
-
-    for (const row of candidateBookings) {
-      const bid = String(row.bookingId);
-      const status = String(row.status || '').toUpperCase();
-
-      // Loại trừ tuyệt đối các hóa đơn hủy, từ chối, hết hạn, thất bại, chưa thanh toán
-      if (
-        status === 'CANCELLED' ||
-        status === 'REJECTED' ||
-        status === 'PAYMENT_PENDING' ||
-        status === 'PAYMENT_EXPIRED' ||
-        status === 'PAYMENT_FAILED' ||
-        status === 'PAYMENT_REVIEW'
-      ) {
-        continue;
-      }
-
-      const hasActualCheckIn =
-        row.actualCheckInAt !== null &&
-        row.actualCheckInAt !== undefined &&
-        !Number.isNaN(new Date(row.actualCheckInAt as string | Date).getTime());
-
-      // Nhánh 1: Đã hoàn tất thủ tục check-in vào lưu trú (CHECKED_IN hoặc COMPLETED)
-      if (status === 'CHECKED_IN' || status === 'COMPLETED' || hasActualCheckIn) {
-        const effIn = new Date(
-          (hasActualCheckIn ? row.actualCheckInAt : row.checkInAt) as string | Date,
-        );
-        if (
-          !Number.isNaN(effIn.getTime()) &&
-          effIn.getTime() >= monthStartAt.getTime() &&
-          effIn.getTime() < monthEndExclusiveAt.getTime()
-        ) {
-          qualifyingBookings.set(bid, { mode: 'CHECKED_IN_STAGE' });
-        }
-        continue;
-      }
-
-      // Nhánh 2: Đơn đã đặt & thanh toán, KHÔNG hủy bỏ, nhưng khách không làm thủ tục check-in / trễ / No-show
-      // CHỈ tính khi đã TỚI hoặc QUA thời gian check-in (check_in_at <= now)
-      const scheduledCheckIn = new Date(row.checkInAt as string | Date);
-      if (Number.isNaN(scheduledCheckIn.getTime())) continue;
-
-      if (scheduledCheckIn.getTime() > now.getTime()) {
-        // Đơn đặt thành công nhưng chưa tới thời gian check-in -> KHÔNG tính!
-        if (status === 'CONFIRMED' || (status === 'PENDING' && Boolean(Number(row.hasPaidTx)))) {
-          excludedFutureUnarrivedInvoicesCount += 1;
-        }
-        continue;
-      }
-
-      const isNoShowStatus = status === 'NO_SHOW' || status === 'CLOSED_NO_SHOW';
-      const isPaidUncancelledPastCheckIn =
-        !Boolean(Number(row.hasRefundedTx)) &&
-        (status === 'CONFIRMED' || (status === 'PENDING' && Boolean(Number(row.hasPaidTx))));
-
-      if (isNoShowStatus || isPaidUncancelledPastCheckIn) {
-        qualifyingBookings.set(bid, { mode: 'LATE_OR_NOSHOW_COMMITTED' });
-      }
-    }
-
-    if (qualifyingBookings.size > 0) {
-      const qIds = [...qualifyingBookings.keys()];
-      const ph = qIds.map(() => '?').join(',');
-      const roomLines = (await this.dataSource
-        .query(
-          `SELECT
-             br.booking_id AS bookingId,
-             br.room_id AS roomId,
-             COALESCE(r.name, CONCAT('Loại phòng #', br.room_id)) AS roomName,
-             COALESCE(r.service_tier, 'STANDARD') AS serviceTier,
-             COALESCE(r.price_per_night, br.price_per_night, 0) AS pricePerNight,
-             COALESCE(r.total_rooms, 0) AS totalRooms,
-             br.quantity AS quantity,
-             br.nights AS nights
-           FROM booking_rooms br
-           LEFT JOIN rooms r ON r.id = br.room_id
-           WHERE br.booking_id IN (${ph})`,
-          qIds,
-        )
-        .catch(() => [])) as Array<Record<string, unknown>>;
-
-      for (const rl of roomLines) {
-        const bid = String(rl.bookingId);
-        const qInfo = qualifyingBookings.get(bid);
-        if (!qInfo) continue;
-
-        const rid = String(rl.roomId);
-        const qty = Math.max(0, Math.floor(Number(rl.quantity || 0)));
-        const nights = Math.max(1, Math.floor(Number(rl.nights || 1)));
-        if (qty <= 0) continue;
-
-        if (!bucketByRoomId.has(rid)) {
-          bucketByRoomId.set(rid, {
-            roomTypeId: rid,
-            roomTypeName: String(rl.roomName || `Loại phòng #${rid}`),
-            serviceTier: String(rl.serviceTier || 'STANDARD'),
-            pricePerNight: Math.round(Number(rl.pricePerNight || 0)),
-            totalPhysicalInventory: Math.max(0, Number(rl.totalRooms || 0)),
-            checkedInRoomsCount: 0,
-            lateOrNoShowRoomsCount: 0,
-            totalRentedRoomNights: 0,
-            invoiceIds: new Set<string>(),
-          });
-        }
-
-        const bucket = bucketByRoomId.get(rid)!;
-        if (qInfo.mode === 'CHECKED_IN_STAGE') {
-          bucket.checkedInRoomsCount += qty;
-        } else {
-          bucket.lateOrNoShowRoomsCount += qty;
-        }
-        bucket.totalRentedRoomNights += qty * nights;
-        bucket.invoiceIds.add(bid);
-      }
-    }
-
-    let totalCheckedInRooms = 0;
-    let totalLateOrNoShowRooms = 0;
+    const countedInvoices = new Set<string>();
+    let totalRentedRoomsCount = 0;
     let totalRentedRoomNights = 0;
-    const allCountedInvoices = new Set<string>();
+    let noShowRoomsCount = 0;
+    let lateRoomsCount = 0;
+    for (const row of [...ticketRows, ...legacyRows]) {
+      const kind = classifyRoom(row, now);
+      if (!kind) continue;
+      const nights = roomNightsInMonth(
+        {
+          checkInAt: row.checkInAt as Date | string,
+          checkOutAt: row.checkOutAt as Date | string,
+          leftAt: roomLeftAt(row, kind),
+        },
+        bounds.monthStartDate,
+        bounds.monthEndInclusiveDate,
+      );
+      const quantity = Math.max(0, Math.floor(Number(row.quantity || 0)));
+      if (nights === null || quantity === 0) continue;
 
-    for (const b of bucketByRoomId.values()) {
-      totalCheckedInRooms += b.checkedInRoomsCount;
-      totalLateOrNoShowRooms += b.lateOrNoShowRoomsCount;
-      totalRentedRoomNights += b.totalRentedRoomNights;
-      for (const invId of b.invoiceIds) {
-        allCountedInvoices.add(invId);
+      const bucket = bucketFor(String(row.roomTypeId), row);
+      if (kind === 'LATE') {
+        bucket.late += quantity;
+        lateRoomsCount += quantity;
+        continue;
       }
+      if (kind === 'NO_SHOW') {
+        bucket.noShow += quantity;
+        noShowRoomsCount += quantity;
+      }
+      bucket.rooms += quantity;
+      bucket.nights += quantity * nights;
+      bucket.invoiceIds.add(String(row.bookingId));
+      totalRentedRoomsCount += quantity;
+      totalRentedRoomNights += quantity * nights;
+      countedInvoices.add(String(row.bookingId));
     }
-
-    const totalRentedRoomsCount = totalCheckedInRooms + totalLateOrNoShowRooms;
-    const pct = (val: number) =>
-      totalRentedRoomsCount > 0
-        ? Number(((val / totalRentedRoomsCount) * 100).toFixed(1))
-        : 0;
-
-    const roomTypes: RoomTypeRentalItemStat[] = [...bucketByRoomId.values()].map((b) => {
-      const totalForType = b.checkedInRoomsCount + b.lateOrNoShowRoomsCount;
-      return {
-        roomTypeId: b.roomTypeId,
-        roomTypeName: b.roomTypeName,
-        serviceTier: b.serviceTier,
-        pricePerNight: b.pricePerNight,
-        totalPhysicalInventory: b.totalPhysicalInventory,
-        checkedInRoomsCount: b.checkedInRoomsCount,
-        lateOrNoShowRoomsCount: b.lateOrNoShowRoomsCount,
-        totalRentedRoomsCount: totalForType,
-        totalRentedRoomNights: b.totalRentedRoomNights,
-        qualifyingInvoicesCount: b.invoiceIds.size,
-        percentageOfTotalRented: pct(totalForType),
-      };
-    });
 
     return {
       month: bounds.month,
@@ -453,12 +407,22 @@ export class HotelRoomTypeRentalStatsService {
       monthStartDate: bounds.monthStartDate,
       monthEndInclusiveDate: bounds.monthEndInclusiveDate,
       totalRentedRoomsCount,
-      checkedInRoomsCount: totalCheckedInRooms,
-      lateOrNoShowRoomsCount: totalLateOrNoShowRooms,
+      noShowRoomsCount,
+      lateRoomsCount,
       totalRentedRoomNights,
-      qualifyingInvoicesCount: allCountedInvoices.size,
-      excludedFutureUnarrivedInvoicesCount,
-      roomTypes,
+      qualifyingInvoicesCount: countedInvoices.size,
+      roomTypes: [...buckets.values()].map(({ rooms, noShow, late, nights, invoiceIds, ...info }) => ({
+        ...info,
+        totalRentedRoomsCount: rooms,
+        noShowRoomsCount: noShow,
+        lateRoomsCount: late,
+        totalRentedRoomNights: nights,
+        qualifyingInvoicesCount: invoiceIds.size,
+        percentageOfTotalRented:
+          totalRentedRoomsCount > 0
+            ? Number(((rooms / totalRentedRoomsCount) * 100).toFixed(1))
+            : 0,
+      })),
     };
   }
 }

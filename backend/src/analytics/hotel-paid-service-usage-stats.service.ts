@@ -9,35 +9,52 @@ import {
   AccessibleStatisticsHotelItem,
   HotelMonthlyStatisticsService,
 } from './hotel-monthly-statistics.service';
+import {
+  cleanServiceDisplayName,
+  collectCompensation,
+  collectInStayUsage,
+  collectPreBookedUsage,
+  loadHotelPaidServiceCatalog,
+  PaidServiceCatalog,
+} from './hotel-paid-service-lines';
 
 const DEFAULT_HOTEL_TZ = 'Asia/Ho_Chi_Minh';
 
-export interface PaidServiceUsageItemStat {
+/** Lượt dùng và tiền của một dịch vụ trả phí (hoặc cộng cả tháng). */
+export interface PaidServiceUsageFigures {
+  /** Suất khách trả tiền mua kèm lúc đặt phòng */
+  preBookedUnitsCount: number;
+  /** Suất dịch vụ trả phí được tặng theo hạng phòng */
+  includedFreeUnitsCount: number;
+  /** Suất khách trả tiền mua thêm lúc đang ở */
+  inStayUnitsCount: number;
+  /** Tổng lượt dùng = 3 loại trên cộng lại */
+  totalUnitsOrdered: number;
+  totalOrdersCount: number;
+  /** Tiền theo giá gốc = tiền được giảm + tiền khách trả */
+  grossAmountVnd: number;
+  /** Tiền chương trình khuyến mãi giảm ngay trên hóa đơn */
+  discountAmountVnd: number;
+  /** Tiền khách đã trả sau khi giảm */
+  paidAmountVnd: number;
+  /** Tiền chương trình bù vào số dư của khách đã trả đủ từ trước; không làm đổi hóa đơn cũ */
+  compensatedAmountVnd: number;
+}
+
+export interface PaidServiceUsageItemStat extends PaidServiceUsageFigures {
   serviceId: string;
   serviceName: string;
   unit: string;
   baseUnitPrice: number;
-  preBookedUnitsCount: number;
-  inStayUnitsCount: number;
-  totalUnitsOrdered: number;
-  preBookedOrdersCount: number;
-  inStayOrdersCount: number;
-  totalOrdersCount: number;
-  totalRevenueVnd: number;
   percentageOfTotalUnits: number;
 }
 
-export interface SingleMonthPaidServiceUsageStats {
+export interface SingleMonthPaidServiceUsageStats extends PaidServiceUsageFigures {
   month: number;
   year: number;
   periodLabel: string;
   monthStartDate: string;
   monthEndInclusiveDate: string;
-  totalUnitsOrdered: number;
-  preBookedUnitsCount: number;
-  inStayUnitsCount: number;
-  totalOrdersCount: number;
-  totalPaidServiceRevenueVnd: number;
   services: PaidServiceUsageItemStat[];
 }
 
@@ -52,37 +69,6 @@ export interface HotelPaidServiceUsageComparisonResponse {
   evaluatedAt: string;
   currentMonth: SingleMonthPaidServiceUsageStats;
   previousMonth: SingleMonthPaidServiceUsageStats;
-}
-
-interface FlowAccumulatedServiceEntry {
-  serviceId: string;
-  fallbackName: string;
-  fallbackUnit: string;
-  fallbackUnitPrice: number;
-  unitsCount: number;
-  revenueVnd: number;
-  orderKeys: Set<string>;
-}
-
-function parseJsonSafe<T>(val: unknown, fallback: T): T {
-  if (val === null || val === undefined) return fallback;
-  if (typeof val === 'object') return val as T;
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (!trimmed) return fallback;
-    try {
-      return JSON.parse(trimmed) as T;
-    } catch {
-      return fallback;
-    }
-  }
-  return fallback;
-}
-
-function cleanServiceDisplayName(rawName: string): string {
-  const s = String(rawName || '').trim();
-  if (!s) return 'Dịch vụ trả phí';
-  return s.replace(/\s*\([^()]+\)\s*$/, '').trim() || s;
 }
 
 function getLocalYearMonthInTz(
@@ -120,20 +106,18 @@ function computeMonthBoundaries(year: number, month: number) {
 }
 
 /**
- * SERVICE ĐỘC LẬP 100% CHO BIỂU ĐỒ 4:
- * Thống kê số lượng suất dịch vụ trả phí được đặt mua trong Tháng hiện tại và Tháng trước.
+ * BIỂU ĐỒ 4: lượt dùng và tiền của từng dịch vụ TRẢ PHÍ, cho tháng đang xem và tháng trước.
  *
- * Tách riêng hoàn toàn thành 2 hàm xử lý cho 2 luồng độc lập để không bao giờ gây lỗi chéo:
- * - Hàm Luồng 1 (`collectPreBookedPaidServicesInMonth`):
- *   Quét các dịch vụ TRẢ PHÍ khách đặt mua kèm ngay trong hóa đơn đặt vé thuê phòng (`booking_service_snapshots`)
- *   của các hóa đơn đã thanh toán & không bị hủy đặt trong đúng khung tháng `[monthStartAt, monthEndExclusiveAt)`.
- *   Cộng đúng SỐ SUẤT (`quantity`, VD mua 3 suất Spa -> ghi nhận +3, không phải +1), không phụ thuộc đã dùng hay chưa.
- * - Hàm Luồng 2 (`collectInStayPaidServicesInMonth`):
- *   Quét các dịch vụ TRẢ PHÍ khách đặt mua thêm trong thời gian đang lưu trú (`in_stay_service_invoices` đã `PAID`
- *   và `service_requests` trả phí trực tiếp chưa nằm trong `in_stay_service_invoices` hay `prebooked_bundled_service_fulfillments`)
- *   phát sinh đúng trong khung tháng `[monthStartAt, monthEndExclusiveAt)`.
- *   Cộng đúng số suất mua trả phí (`payableQuantity`, VD mua 2 suất Spa + 3 suất Buffet -> +2 Spa, +3 Buffet).
- * - Phân quyền: Chỉ ADMIN và Chủ / Quản lý khách sạn (`MANAGER` / `QUAN_LY`) của cơ sở đó được xem; Lễ tân bị chặn 403.
+ *   1) Chỉ tính dịch vụ có bán lấy tiền. Tiện ích miễn phí chung của khách sạn bị loại hẳn.
+ *   2) Lượt dùng = suất mua kèm lúc đặt phòng + suất được tặng theo hạng phòng + suất mua thêm lúc ở.
+ *      Khách gọi dùng suất đã mua / đã được tặng từ lúc đặt phòng thì không đếm lại lần nữa.
+ *   3) Tiền: giá gốc = tiền chương trình giảm + tiền khách trả. Suất tặng không có tiền.
+ *   4) Xếp vào tháng khách ĐẶT MUA. Chương trình 29/12 → 02/01: mua ngày 29–31 thuộc tháng 12,
+ *      mua ngày 01–02 thuộc tháng 1, mỗi hóa đơn mang theo đúng số tiền đã giảm của nó.
+ *   5) Suất mua kèm và suất tặng được tính ngay khi đơn đã thanh toán, dù khách chưa dùng tới.
+ *   6) Không tính đơn hủy, chưa thanh toán hoặc đã hoàn tiền; hủy một số vé thì chỉ bỏ dịch vụ của vé đó.
+ *   7) Lượt mua thêm lúc ở chỉ tính hóa đơn trả online qua VNPay; phiếu thu tại quầy chưa áp dụng.
+ * - Phân quyền: chỉ ADMIN và Chủ / Quản lý của khách sạn đó được xem; Lễ tân bị chặn 403.
  */
 @Injectable()
 export class HotelPaidServiceUsageStatsService {
@@ -205,7 +189,7 @@ export class HotelPaidServiceUsageStatsService {
     const prevYear = targetMonth === 1 ? targetYear - 1 : targetYear;
 
     // Nạp danh mục các dịch vụ trả phí đang áp dụng cho các phòng của khách sạn
-    const paidServiceCatalog = await this.loadHotelPaidServiceCatalog(hotelId);
+    const paidServiceCatalog = await loadHotelPaidServiceCatalog(this.dataSource, hotelId);
 
     const [currentMonthStats, previousMonthStats] = await Promise.all([
       this.computeSingleMonthPaidServiceUsage(
@@ -236,460 +220,81 @@ export class HotelPaidServiceUsageStatsService {
     };
   }
 
-  private async loadHotelPaidServiceCatalog(
-    hotelId: string,
-  ): Promise<Map<string, { serviceId: string; name: string; unit: string; basePrice: number }>> {
-    const catalog = new Map<
-      string,
-      { serviceId: string; name: string; unit: string; basePrice: number }
-    >();
-
-    // 1. Các dịch vụ trả phí gắn vào các hạng phòng của khách sạn qua room_service_assignments
-    const assignedRows = (await this.dataSource
-      .query(
-        `SELECT DISTINCT
-           rs.id AS serviceId,
-           rs.name AS name,
-           COALESCE(rs.unit, 'suất') AS unit,
-           COALESCE(rsa.custom_price, rs.base_price, 0) AS effectivePrice,
-           COALESCE(rs.is_complimentary, 0) AS svcComplimentary,
-           COALESCE(rs.is_global_complimentary, 0) AS globalComplimentary,
-           COALESCE(rsa.is_complimentary, 0) AS assignComplimentary,
-           rsa.offer_mode AS offerMode
-         FROM room_service_assignments rsa
-         INNER JOIN rooms r ON r.id = rsa.room_id AND r.hotel_id = ? AND r.deleted_at IS NULL
-         INNER JOIN room_services rs ON rs.id = rsa.service_id
-         WHERE COALESCE(rs.is_global_complimentary, 0) = 0
-           AND COALESCE(rsa.custom_price, rs.base_price, 0) > 0`,
-        [hotelId],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
-
-    for (const row of assignedRows) {
-      const offerMode = row.offerMode ? String(row.offerMode).toUpperCase() : '';
-      if (offerMode === 'NOT_OFFERED' || offerMode === 'GLOBAL_INCLUDED') continue;
-      if (
-        Boolean(Number(row.assignComplimentary)) &&
-        Boolean(Number(row.svcComplimentary)) &&
-        offerMode !== 'PAID_ADDON' &&
-        offerMode !== 'INCLUDED_QUOTA'
-      ) {
-        continue;
-      }
-      const sid = String(row.serviceId);
-      if (!catalog.has(sid)) {
-        catalog.set(sid, {
-          serviceId: sid,
-          name: String(row.name || `Dịch vụ #${sid}`),
-          unit: String(row.unit || 'suất'),
-          basePrice: Math.round(Number(row.effectivePrice || 0)),
-        });
-      }
-    }
-
-    // 2. Các dịch vụ trả phí khai báo trực tiếp thuộc khách sạn trong bảng room_services
-    const hotelSvcRows = (await this.dataSource
-      .query(
-        `SELECT
-           rs.id AS serviceId,
-           rs.name AS name,
-           COALESCE(rs.unit, 'suất') AS unit,
-           COALESCE(rs.base_price, 0) AS basePrice,
-           COALESCE(rs.is_complimentary, 0) AS isComplimentary,
-           COALESCE(rs.is_global_complimentary, 0) AS isGlobalComplimentary
-         FROM room_services rs
-         WHERE rs.hotel_id = ?
-           AND COALESCE(rs.is_complimentary, 0) = 0
-           AND COALESCE(rs.is_global_complimentary, 0) = 0
-           AND COALESCE(rs.base_price, 0) > 0
-         ORDER BY rs.id ASC`,
-        [hotelId],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
-
-    for (const row of hotelSvcRows) {
-      const sid = String(row.serviceId);
-      if (!catalog.has(sid)) {
-        catalog.set(sid, {
-          serviceId: sid,
-          name: String(row.name || `Dịch vụ #${sid}`),
-          unit: String(row.unit || 'suất'),
-          basePrice: Math.round(Number(row.basePrice || 0)),
-        });
-      }
-    }
-
-    return catalog;
-  }
-
-  /**
-   * HÀM ĐỘC LẬP LUỒNG 1:
-   * Chỉ quét dịch vụ trả phí khách đặt mua KÈM ngay lúc đặt vé thuê phòng (`booking_service_snapshots`)
-   * trong đúng khung tháng `[monthStartAt, monthEndExclusiveAt)`.
-   * Ghi nhận đúng số suất (`quantity`, VD 3 hoặc 4 suất), không cần xét khách đã dùng hay chưa.
-   */
-  private async collectPreBookedPaidServicesInMonth(
-    hotelId: string,
-    monthStartAt: Date,
-    monthEndExclusiveAt: Date,
-  ): Promise<Map<string, FlowAccumulatedServiceEntry>> {
-    const result = new Map<string, FlowAccumulatedServiceEntry>();
-
-    const rows = (await this.dataSource
-      .query(
-        `SELECT
-           bss.booking_id AS bookingId,
-           bss.service_id AS serviceId,
-           bss.service_name AS serviceName,
-           COALESCE(bss.unit, 'suất') AS unit,
-           COALESCE(bss.unit_price, bss.base_price, 0) AS unitPrice,
-           bss.quantity AS quantity,
-           COALESCE(bss.total_amount, 0) AS totalAmount,
-           COALESCE(bss.is_complimentary, 0) AS isComplimentary,
-           b.created_at AS bookingCreatedAt
-         FROM booking_service_snapshots bss
-         INNER JOIN bookings b ON b.id = bss.booking_id
-         WHERE b.hotel_id = ?
-           AND bss.status = 'ACTIVE'
-           AND bss.quantity > 0
-           AND b.created_at >= ?
-           AND b.created_at < ?
-           AND (
-             b.status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'NO_SHOW', 'CLOSED_NO_SHOW')
-             OR (
-               b.status = 'PENDING'
-               AND EXISTS (
-                 SELECT 1 FROM payment_transactions pt
-                 WHERE pt.booking_id = b.id
-                   AND pt.status IN ('PAID', 'PAID_REQUIRES_REVIEW')
-               )
-             )
-           )`,
-        [hotelId, monthStartAt, monthEndExclusiveAt],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
-
-    for (const r of rows) {
-      const createdAt = new Date(r.bookingCreatedAt as string | Date);
-      if (
-        Number.isNaN(createdAt.getTime()) ||
-        createdAt.getTime() < monthStartAt.getTime() ||
-        createdAt.getTime() >= monthEndExclusiveAt.getTime()
-      ) {
-        continue;
-      }
-
-      const paidQty = Math.max(0, Math.floor(Number(r.quantity || 0)));
-      if (paidQty <= 0) continue;
-
-      const unitPrice = Math.max(0, Number(r.unitPrice || 0));
-      const totalAmt = Math.max(0, Number(r.totalAmount || 0));
-      const isComp = Boolean(Number(r.isComplimentary));
-
-      // Bỏ qua các tiện ích miễn phí 0đ đi kèm hạng phòng
-      if ((isComp && totalAmt <= 0 && unitPrice <= 0) || (unitPrice <= 0 && totalAmt <= 0)) {
-        continue;
-      }
-
-      const sid = String(r.serviceId);
-      const orderKey = `PREBOOK:${r.bookingId}`;
-      const lineRev = totalAmt > 0 ? Math.round(totalAmt) : Math.round(unitPrice * paidQty);
-
-      if (!result.has(sid)) {
-        result.set(sid, {
-          serviceId: sid,
-          fallbackName: cleanServiceDisplayName(String(r.serviceName || '')),
-          fallbackUnit: String(r.unit || 'suất'),
-          fallbackUnitPrice: Math.round(unitPrice),
-          unitsCount: 0,
-          revenueVnd: 0,
-          orderKeys: new Set<string>(),
-        });
-      }
-      const entry = result.get(sid)!;
-      entry.unitsCount += paidQty;
-      entry.revenueVnd += lineRev;
-      entry.orderKeys.add(orderKey);
-    }
-
-    return result;
-  }
-
-  /**
-   * HÀM ĐỘC LẬP LUỒNG 2:
-   * Chỉ quét dịch vụ trả phí khách đặt mua THÊM trong thời gian lưu trú (`in_stay_service_invoices`
-   * đã thanh toán và các phiếu `service_requests` mua trực tiếp độc lập) phát sinh đúng trong khung
-   * tháng `[monthStartAt, monthEndExclusiveAt)`.
-   */
-  private async collectInStayPaidServicesInMonth(
-    hotelId: string,
-    monthStartAt: Date,
-    monthEndExclusiveAt: Date,
-  ): Promise<Map<string, FlowAccumulatedServiceEntry>> {
-    const result = new Map<string, FlowAccumulatedServiceEntry>();
-    const excludedServiceRequestIds = new Set<string>();
-
-    // 2A. Nạp danh sách service_request_id sinh từ xác nhận dịch vụ mua kèm lúc đặt phòng (nếu có) để chống đếm trùng
-    const prebookedFulfillmentLinks = (await this.dataSource
-      .query(
-        `SELECT service_request_id AS serviceRequestId
-         FROM prebooked_bundled_service_fulfillments
-         WHERE hotel_id = ? AND service_request_id IS NOT NULL`,
-        [hotelId],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
-
-    for (const row of prebookedFulfillmentLinks) {
-      if (row.serviceRequestId !== null && row.serviceRequestId !== undefined) {
-        excludedServiceRequestIds.add(String(row.serviceRequestId));
-      }
-    }
-
-    // 2B. Quét hóa đơn mua dịch vụ trả phí trong kỳ lưu trú qua cổng VNPay (in_stay_service_invoices)
-    const allInStayVnpayInvoices = (await this.dataSource
-      .query(
-        `SELECT
-           id,
-           items_json AS itemsJson,
-           service_request_ids_json AS serviceRequestIdsJson,
-           paid_at AS paidAt,
-           created_at AS createdAt
-         FROM in_stay_service_invoices
-         WHERE hotel_id = ?
-           AND payment_status = 'PAID'
-           AND order_status <> 'CANCELLED'`,
-        [hotelId],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
-
-    for (const inv of allInStayVnpayInvoices) {
-      // Đánh dấu mọi service_request_id thuộc hóa đơn VNPay để không bao giờ cộng lặp ở bước 2C
-      const linkedSrIds = parseJsonSafe<Array<string | number>>(inv.serviceRequestIdsJson, []);
-      for (const srid of linkedSrIds) {
-        excludedServiceRequestIds.add(String(srid));
-      }
-
-      const orderAt = new Date((inv.paidAt || inv.createdAt) as string | Date);
-      if (
-        Number.isNaN(orderAt.getTime()) ||
-        orderAt.getTime() < monthStartAt.getTime() ||
-        orderAt.getTime() >= monthEndExclusiveAt.getTime()
-      ) {
-        // Nằm ngoài khung tháng đang xét -> tuyệt đối không cộng
-        continue;
-      }
-
-      const items = parseJsonSafe<
-        Array<{
-          serviceId?: string | number;
-          serviceName?: string;
-          unit?: string;
-          requestedQuantity?: number;
-          tierFreeUnitsApplied?: number;
-          payableQuantity?: number;
-          unitPrice?: number;
-          netAmountAfterPromo?: number;
-          grossAmount?: number;
-        }>
-      >(inv.itemsJson, []);
-
-      const orderKey = `INSTAY_VNPAY:${inv.id}`;
-      for (const item of items) {
-        const sid = String(item?.serviceId || '').trim();
-        if (!sid) continue;
-
-        const payableQty =
-          item?.payableQuantity !== undefined && item?.payableQuantity !== null
-            ? Math.max(0, Math.floor(Number(item.payableQuantity)))
-            : Math.max(
-                0,
-                Math.floor(
-                  Number(item?.requestedQuantity || 0) -
-                    Number(item?.tierFreeUnitsApplied || 0),
-                ),
-              );
-        const unitPrice = Math.max(0, Number(item?.unitPrice || 0));
-        const netRev = Math.max(
-          0,
-          Math.round(Number(item?.netAmountAfterPromo ?? item?.grossAmount ?? unitPrice * payableQty)),
-        );
-
-        if (payableQty <= 0 || (unitPrice <= 0 && netRev <= 0)) {
-          continue;
-        }
-
-        if (!result.has(sid)) {
-          result.set(sid, {
-            serviceId: sid,
-            fallbackName: cleanServiceDisplayName(String(item?.serviceName || '')),
-            fallbackUnit: String(item?.unit || 'suất'),
-            fallbackUnitPrice: Math.round(unitPrice),
-            unitsCount: 0,
-            revenueVnd: 0,
-            orderKeys: new Set<string>(),
-          });
-        }
-        const entry = result.get(sid)!;
-        entry.unitsCount += payableQty;
-        entry.revenueVnd += netRev;
-        entry.orderKeys.add(orderKey);
-      }
-    }
-
-    // 2C. Quét các phiếu mua dịch vụ trả phí trực tiếp trong kỳ lưu trú tại quầy (service_requests độc lập)
-    const directRequests = (await this.dataSource
-      .query(
-        `SELECT
-           sr.id AS id,
-           sr.service_id AS serviceId,
-           sr.service_name AS serviceName,
-           sr.unit_price AS unitPrice,
-           sr.quantity AS quantity,
-           sr.total_price AS totalPrice,
-           sr.created_at AS createdAt
-         FROM service_requests sr
-         INNER JOIN bookings b ON b.id = sr.booking_id
-         WHERE b.hotel_id = ?
-           AND sr.status NOT IN ('CANCELLED', 'FAILED')
-           AND sr.quantity > 0
-           AND sr.created_at >= ?
-           AND sr.created_at < ?
-           AND (COALESCE(sr.unit_price, 0) > 0 OR COALESCE(sr.total_price, 0) > 0)`,
-        [hotelId, monthStartAt, monthEndExclusiveAt],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
-
-    for (const sr of directRequests) {
-      const srId = String(sr.id);
-      if (excludedServiceRequestIds.has(srId)) {
-        continue;
-      }
-
-      const createdAt = new Date(sr.createdAt as string | Date);
-      if (
-        Number.isNaN(createdAt.getTime()) ||
-        createdAt.getTime() < monthStartAt.getTime() ||
-        createdAt.getTime() >= monthEndExclusiveAt.getTime()
-      ) {
-        continue;
-      }
-
-      const qty = Math.max(0, Math.floor(Number(sr.quantity || 0)));
-      const unitPrice = Math.max(0, Number(sr.unitPrice || 0));
-      const totalPrice = Math.max(0, Math.round(Number(sr.totalPrice || 0)));
-      if (qty <= 0 || (unitPrice <= 0 && totalPrice <= 0)) continue;
-
-      const sid = String(sr.serviceId);
-      if (!result.has(sid)) {
-        result.set(sid, {
-          serviceId: sid,
-          fallbackName: cleanServiceDisplayName(String(sr.serviceName || '')),
-          fallbackUnit: 'suất',
-          fallbackUnitPrice: Math.round(unitPrice),
-          unitsCount: 0,
-          revenueVnd: 0,
-          orderKeys: new Set<string>(),
-        });
-      }
-      const entry = result.get(sid)!;
-      entry.unitsCount += qty;
-      entry.revenueVnd += totalPrice > 0 ? totalPrice : Math.round(unitPrice * qty);
-      entry.orderKeys.add(`DIRECT_SR:${srId}`);
-    }
-
-    return result;
-  }
-
   private async computeSingleMonthPaidServiceUsage(
     hotelId: string,
-    paidServiceCatalog: Map<
-      string,
-      { serviceId: string; name: string; unit: string; basePrice: number }
-    >,
+    catalog: PaidServiceCatalog,
     year: number,
     month: number,
   ): Promise<SingleMonthPaidServiceUsageStats> {
     const bounds = computeMonthBoundaries(year, month);
-    const { monthStartAt, monthEndExclusiveAt } = bounds;
-
-    // Gọi 2 hàm độc lập cho 2 luồng mua dịch vụ trả phí
-    const [preBookedMap, inStayMap] = await Promise.all([
-      this.collectPreBookedPaidServicesInMonth(hotelId, monthStartAt, monthEndExclusiveAt),
-      this.collectInStayPaidServicesInMonth(hotelId, monthStartAt, monthEndExclusiveAt),
+    const range = [bounds.monthStartAt, bounds.monthEndExclusiveAt] as const;
+    const db = this.dataSource;
+    const [preBooked, inStay, compensation] = await Promise.all([
+      collectPreBookedUsage(db, hotelId, catalog, ...range),
+      collectInStayUsage(db, hotelId, catalog, ...range),
+      collectCompensation(db, hotelId, ...range),
     ]);
 
-    const allServiceIds = new Set<string>([
-      ...paidServiceCatalog.keys(),
-      ...preBookedMap.keys(),
-      ...inStayMap.keys(),
-    ]);
-
-    const mergedRows: Array<Omit<PaidServiceUsageItemStat, 'percentageOfTotalUnits'>> = [];
-    let totalPreBookedUnits = 0;
-    let totalInStayUnits = 0;
-    let totalPaidServiceRevenueVnd = 0;
-    const allOrderKeys = new Set<string>();
-
-    for (const sid of allServiceIds) {
-      const cat = paidServiceCatalog.get(sid);
-      const pre = preBookedMap.get(sid);
-      const ins = inStayMap.get(sid);
-
-      const preUnits = pre?.unitsCount ?? 0;
-      const inStayUnits = ins?.unitsCount ?? 0;
-      const totalUnits = preUnits + inStayUnits;
-      const totalRev = (pre?.revenueVnd ?? 0) + (ins?.revenueVnd ?? 0);
-
-      const svcOrderKeys = new Set<string>();
-      if (pre) {
-        for (const k of pre.orderKeys) {
-          svcOrderKeys.add(k);
-          allOrderKeys.add(k);
-        }
-      }
-      if (ins) {
-        for (const k of ins.orderKeys) {
-          svcOrderKeys.add(k);
-          allOrderKeys.add(k);
-        }
-      }
-
-      totalPreBookedUnits += preUnits;
-      totalInStayUnits += inStayUnits;
-      totalPaidServiceRevenueVnd += totalRev;
-
-      mergedRows.push({
-        serviceId: sid,
-        serviceName:
-          cat?.name || pre?.fallbackName || ins?.fallbackName || `Dịch vụ trả phí #${sid}`,
-        unit: cat?.unit || pre?.fallbackUnit || ins?.fallbackUnit || 'suất',
-        baseUnitPrice:
-          cat?.basePrice || pre?.fallbackUnitPrice || ins?.fallbackUnitPrice || 0,
-        preBookedUnitsCount: preUnits,
-        inStayUnitsCount: inStayUnits,
-        totalUnitsOrdered: totalUnits,
-        preBookedOrdersCount: pre ? pre.orderKeys.size : 0,
-        inStayOrdersCount: ins ? ins.orderKeys.size : 0,
-        totalOrdersCount: svcOrderKeys.size,
-        totalRevenueVnd: totalRev,
-      });
-    }
-
-    const totalUnitsOrdered = totalPreBookedUnits + totalInStayUnits;
-    const pct = (val: number) =>
-      totalUnitsOrdered > 0 ? Number(((val / totalUnitsOrdered) * 100).toFixed(1)) : 0;
-
-    mergedRows.sort((a, b) => {
-      if (b.totalUnitsOrdered !== a.totalUnitsOrdered) {
-        return b.totalUnitsOrdered - a.totalUnitsOrdered;
-      }
-      return a.serviceName.localeCompare(b.serviceName, 'vi');
+    const emptyFigures = (): PaidServiceUsageFigures => ({
+      preBookedUnitsCount: 0,
+      includedFreeUnitsCount: 0,
+      inStayUnitsCount: 0,
+      totalUnitsOrdered: 0,
+      totalOrdersCount: 0,
+      grossAmountVnd: 0,
+      discountAmountVnd: 0,
+      paidAmountVnd: 0,
+      compensatedAmountVnd: 0,
     });
+    const services = new Map<
+      string,
+      Omit<PaidServiceUsageItemStat, 'percentageOfTotalUnits'> & { orderKeys: Set<string> }
+    >();
+    const serviceFor = (
+      serviceId: string,
+      info: { serviceName: string; unit?: string | null; unitPrice?: number },
+    ) => {
+      let service = services.get(serviceId);
+      if (!service) {
+        const known = catalog.get(serviceId);
+        service = {
+          serviceId,
+          serviceName: known?.name || cleanServiceDisplayName(info.serviceName),
+          unit: known?.unit || info.unit || 'suất',
+          baseUnitPrice: known?.basePrice || info.unitPrice || 0,
+          ...emptyFigures(),
+          orderKeys: new Set<string>(),
+        };
+        services.set(serviceId, service);
+      }
+      return service;
+    };
 
-    const services: PaidServiceUsageItemStat[] = mergedRows.map((item) => ({
-      ...item,
-      percentageOfTotalUnits: pct(item.totalUnitsOrdered),
-    }));
+    // Mọi dịch vụ trả phí của khách sạn đều hiện trên biểu đồ, kể cả dịch vụ chưa ai dùng
+    for (const known of catalog.values()) serviceFor(known.serviceId, { serviceName: known.name });
+
+    const total = emptyFigures();
+    const orderKeys = new Set<string>();
+    for (const line of [...preBooked, ...inStay]) {
+      const service = serviceFor(line.serviceId, line);
+      for (const target of [service, total]) {
+        if (line.source === 'PRE_BOOKED') target.preBookedUnitsCount += line.paidUnits;
+        else target.inStayUnitsCount += line.paidUnits;
+        target.includedFreeUnitsCount += line.freeUnits;
+        target.totalUnitsOrdered += line.paidUnits + line.freeUnits;
+        target.grossAmountVnd += line.discountVnd + line.paidVnd;
+        target.discountAmountVnd += line.discountVnd;
+        target.paidAmountVnd += line.paidVnd;
+      }
+      service.orderKeys.add(line.orderKey);
+      orderKeys.add(line.orderKey);
+    }
+    for (const { kind, serviceId, serviceName, amountVnd } of compensation) {
+      if (kind !== 'SERVICE' || !serviceId) continue;
+      serviceFor(serviceId, { serviceName }).compensatedAmountVnd += amountVnd;
+      total.compensatedAmountVnd += amountVnd;
+    }
+    total.totalOrdersCount = orderKeys.size;
 
     return {
       month: bounds.month,
@@ -697,12 +302,21 @@ export class HotelPaidServiceUsageStatsService {
       periodLabel: bounds.periodLabel,
       monthStartDate: bounds.monthStartDate,
       monthEndInclusiveDate: bounds.monthEndInclusiveDate,
-      totalUnitsOrdered,
-      preBookedUnitsCount: totalPreBookedUnits,
-      inStayUnitsCount: totalInStayUnits,
-      totalOrdersCount: allOrderKeys.size,
-      totalPaidServiceRevenueVnd,
-      services,
+      ...total,
+      services: [...services.values()]
+        .map(({ orderKeys: keys, ...service }) => ({
+          ...service,
+          totalOrdersCount: keys.size,
+          percentageOfTotalUnits:
+            total.totalUnitsOrdered > 0
+              ? Number(((service.totalUnitsOrdered / total.totalUnitsOrdered) * 100).toFixed(1))
+              : 0,
+        }))
+        .sort(
+          (a, b) =>
+            b.totalUnitsOrdered - a.totalUnitsOrdered ||
+            a.serviceName.localeCompare(b.serviceName, 'vi'),
+        ),
     };
   }
 }

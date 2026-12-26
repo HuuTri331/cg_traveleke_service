@@ -33,6 +33,7 @@ import {
   BookingAbuseGuardService,
   UNPAID_ABANDON_CANCEL_MS,
 } from './booking-abuse-guard.service';
+import { CustomerWalletService } from '../../customer-wallet/customer-wallet.service';
 import {
   RetryPaymentPricingReconcilerService,
   RetryPricingEvaluationResult,
@@ -64,6 +65,8 @@ export class PaymentAttemptService {
     private readonly abuseGuardService?: BookingAbuseGuardService,
     @Optional()
     private readonly retryPricingReconciler?: RetryPaymentPricingReconcilerService,
+    @Optional()
+    private readonly walletService?: CustomerWalletService,
   ) {}
 
   /**
@@ -289,10 +292,13 @@ export class PaymentAttemptService {
             manager,
           );
 
+          // Số tiền của lượt này đã trừ ví nên phải lấy theo giao dịch, không lấy tổng hóa đơn
+          const attemptAmount = Number(latestAttempt.amount ?? booking.estimatedTotal);
+
           // Tạo URL thanh toán VNPay tương ứng với txnRef hiện tại
           const vnpayUrlData = this.vnpayService.buildPaymentUrl({
             txnRef: latestAttempt.txnRef,
-            amount: Number(booking.estimatedTotal),
+            amount: attemptAmount,
             orderInfo: `Thanh toan don hang ${booking.bookingCode}`,
             ipAddr: clientIp,
             createDate: latestAttempt.createdAt,
@@ -305,7 +311,7 @@ export class PaymentAttemptService {
               bookingCode: booking.bookingCode,
               attemptNo: latestAttempt.attemptNo,
               txnRef: latestAttempt.txnRef,
-              amount: Number(booking.estimatedTotal),
+              amount: attemptAmount,
               paymentUrl: vnpayUrlData.paymentUrl,
               paymentExpiresAt: latestAttempt.gatewayExpireAt.toISOString(),
               holdExpiresAt: hold.holdExpiresAt.toISOString(),
@@ -468,9 +474,20 @@ export class PaymentAttemptService {
         });
         const newAttemptNo = pastAttempts + 1;
         const newTxnRef = `${currentBooking.bookingCode}-A${String(newAttemptNo).padStart(2, '0')}`;
-        const payableAmountForRetry = pricingReconciled
+        const invoiceTotal = pricingReconciled
           ? pricingReconciled.payableTotal
           : Number(currentBooking.estimatedTotal);
+        // Lượt đầu khách đã chọn dùng ví thì lượt này trừ tiếp theo số dư hiện có
+        const walletAmount =
+          this.walletService && (await this.walletService.hasUsedWallet(manager, currentBooking.id))
+            ? await this.walletService.reserveForPayment(manager, {
+                bookingId: currentBooking.id,
+                userId,
+                txnRef: newTxnRef,
+                invoiceTotal,
+              })
+            : 0;
+        const payableAmountForRetry = invoiceTotal - walletAmount;
 
         // Khôi phục trạng thái đơn hàng từ PAYMENT_EXPIRED hoặc PAYMENT_FAILED về PAYMENT_PENDING cho lượt thanh toán mới
         if (
@@ -486,7 +503,7 @@ export class PaymentAttemptService {
             if (logRepo && typeof logRepo.save === 'function' && typeof logRepo.create === 'function') {
               const promoLogSuffix =
                 pricingReconciled && pricingReconciled.hadExpiredPromotionsRemoved
-                  ? ` (Chương trình giảm giá cũ đã hết hạn — áp dụng giá gốc phòng & dịch vụ: ${payableAmountForRetry.toLocaleString('vi-VN')}đ)`
+                  ? ` (Chương trình giảm giá cũ đã hết hạn — áp dụng giá gốc phòng & dịch vụ: ${invoiceTotal.toLocaleString('vi-VN')}đ)`
                   : '';
               await logRepo.save(
                 logRepo.create({
@@ -526,6 +543,8 @@ export class PaymentAttemptService {
           attemptNo: newAttemptNo,
           txnRef: newTxnRef,
           amount: payableAmountForRetry,
+          invoiceTotal,
+          walletAmount,
           paymentUrl: vnpayUrlData.paymentUrl,
           paymentExpiresAt: vnpayUrlData.paymentCutoffAt.toISOString(),
           holdExpiresAt: hold.holdExpiresAt.toISOString(),

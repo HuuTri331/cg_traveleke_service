@@ -59,6 +59,14 @@ import {
   assertBookingOperator,
   assertCommittedEntitlement,
 } from './booking-operation-policy';
+import {
+  ArrivedGuestsInput,
+  assertNoWaitingExtraGuests,
+  bookedRoomGuestsByTicket,
+  loadRoomLimits,
+  recordArrivedGuests,
+  summarizeOrderGuests,
+} from './stay-guest-count';
 
 export interface TicketUnitAssignmentItemInput {
   ticketId: string;
@@ -71,16 +79,15 @@ export interface AllocateOrderTicketsInput {
   commandId?: string;
 }
 
-export interface BatchOrderCheckInInput {
+export interface BatchOrderCheckInInput extends ArrivedGuestsInput {
   assignments?: TicketUnitAssignmentItemInput[];
   autoAssignIfUnassigned?: boolean;
   representativeName?: string;
-  arrivedGuestCount?: number;
   note?: string;
   commandId?: string;
 }
 
-export interface CompleteWaitingTicketsCheckInInput {
+export interface CompleteWaitingTicketsCheckInInput extends ArrivedGuestsInput {
   ticketIds?: string[];
   note?: string;
   commandId?: string;
@@ -260,6 +267,7 @@ export class OrderBatchCheckInService {
       const baseShare = Math.floor(totalInvoicePayable / Math.max(1, totalRoomsCount));
       const rem = totalInvoicePayable - baseShare * Math.max(1, totalRoomsCount);
 
+      const totalGuests = Math.max(totalRoomsCount, Number(booking.totalGuests || 0));
       let seq = 0;
       const created: BookingOrderTicket[] = [];
       for (const line of lines) {
@@ -281,10 +289,9 @@ export class OrderBatchCheckInService {
             roomTypeName: rmName,
             allocatedUnitId: null,
             allocatedRoomNumber: null,
-            adultsCount: Math.max(
-              1,
-              Math.floor(Number(booking.totalGuests || totalRoomsCount) / Math.max(1, totalRoomsCount)),
-            ),
+            // seq đã tăng ở trên nên vé thứ n nhận phần dư khi n <= số dư
+            adultsCount:
+              Math.floor(totalGuests / totalRoomsCount) + (seq <= totalGuests % totalRoomsCount ? 1 : 0),
             childrenCount: 0,
             guestName: booking.contactName,
             roomGrossAmount: share.toFixed(2),
@@ -362,7 +369,9 @@ export class OrderBatchCheckInService {
         t.ticketStatus = OrderTicketStatus.CANCELLED;
         dirty = true;
       }
-      if (!t.allocatedUnitId) {
+      if (t.ticketStatus === OrderTicketStatus.CANCELLED) {
+        // Vé đã hủy không được nhận buồng của vé còn hiệu lực
+      } else if (!t.allocatedUnitId) {
         const pool = unassignedAllocsByType.get(String(t.roomTypeId));
         const matched = pool?.shift();
         if (matched) {
@@ -411,6 +420,7 @@ export class OrderBatchCheckInService {
     );
 
     const now = new Date();
+    const guestInfo = await this.buildTicketGuestInfo(tickets, booking.totalGuests);
     const shapedTickets = tickets.map((t) => {
       const canRevealRoomNumber =
         !isCustomer ||
@@ -435,6 +445,7 @@ export class OrderBatchCheckInService {
         allocatedRoomNumber: canRevealRoomNumber ? t.allocatedRoomNumber : null,
         adultsCount: t.adultsCount,
         childrenCount: t.childrenCount,
+        ...guestInfo(t),
         guestName: t.guestName,
         roomGrossAmount: Number(t.roomGrossAmount || 0),
         roomDiscountAmount: Number(t.roomDiscountAmount || 0),
@@ -471,7 +482,7 @@ export class OrderBatchCheckInService {
       checkOutAt: booking.checkOutAt,
       totalRooms: booking.requestedRoomCount,
       estimatedTotal: Number(booking.estimatedTotal || 0),
-      summary: this.summarizeTickets(tickets),
+      summary: this.summarizeTickets(tickets, booking.totalGuests),
       tickets: shapedTickets,
     };
   }
@@ -842,6 +853,7 @@ export class OrderBatchCheckInService {
     });
 
     const totalActiveTickets = tickets.length - cancelledCount;
+    const guestInfo = await this.buildTicketGuestInfo(tickets, booking.totalGuests);
 
     return {
       orderId: booking.id,
@@ -868,8 +880,13 @@ export class OrderBatchCheckInService {
         unassignedCount,
         checkedOutCount,
         cancelledCount,
+        ...summarizeOrderGuests(tickets, booking.totalGuests),
       },
-      tickets: ticketItems,
+      tickets: ticketItems.map((item, i) => ({
+        ...item,
+        checkedInAt: tickets[i].checkedInAt,
+        ...guestInfo(tickets[i]),
+      })),
       candidatesByRoomType: Object.fromEntries(candidatesByRoomType.entries()),
     };
   }
@@ -1067,6 +1084,8 @@ export class OrderBatchCheckInService {
               .join(', ')} trước khi xác nhận check-in hàng loạt.`,
           );
         }
+
+        await recordArrivedGuests(manager, booking, tickets, pendingHandoverTickets, dto);
 
         const assignedUnitIds = Array.from(
           new Set(
@@ -1377,7 +1396,7 @@ export class OrderBatchCheckInService {
       orderStatus: txResult.booking.status,
       outcome,
       message,
-      summary: this.summarizeTickets(txResult.tickets),
+      summary: this.summarizeTickets(txResult.tickets, txResult.booking.totalGuests),
       newlyCheckedInTickets: txResult.newlyCheckedInTickets.map((t) => ({
         ticketId: t.id,
         ticketLabel: t.ticketLabel,
@@ -1449,9 +1468,11 @@ export class OrderBatchCheckInService {
               (t) => t.ticketStatus === OrderTicketStatus.ARRIVED_WAITING_CLEANING,
             ).length,
             message: 'Không còn phòng nào đang ở trạng thái chờ dọn vệ sinh cần bàn giao.',
-            summary: this.summarizeTickets(allTickets),
+            summary: this.summarizeTickets(allTickets, booking.totalGuests),
           };
         }
+
+        await recordArrivedGuests(manager, booking, allTickets, targetWaitingTickets, dto);
 
         const unitIds = Array.from(
           new Set(
@@ -1559,7 +1580,7 @@ export class OrderBatchCheckInService {
             checkedInAt: t.checkedInAt,
           })),
           stillCleaningReasons,
-          summary: this.summarizeTickets(allTickets),
+          summary: this.summarizeTickets(allTickets, booking.totalGuests),
           message:
             remainingWaiting.length === 0
               ? `Đã bàn giao hoàn tất ${handedOver.length} phòng chờ dọn! Toàn bộ phòng trong hóa đơn ${booking.bookingCode} đã nhận đủ.`
@@ -1595,11 +1616,13 @@ export class OrderBatchCheckInService {
           this.dataSource,
           async (manager: EntityManager) => {
             await assertBookingOperator(manager, booking, actor, 'CHECK_OUT');
+            await assertNoWaitingExtraGuests(manager, booking.id, reqSet);
             const ticketRepo = manager.getRepository(BookingOrderTicket);
             const allocRepo = manager.getRepository(RoomUnitAllocation);
             const slotRepo = manager.getRepository(RoomUnitStaySlot);
             const now = new Date();
             const vacatedUnitIds: string[] = [];
+            const inHouseBefore = summarizeOrderGuests(tickets, booking.totalGuests).inHouseGuestCount;
 
             for (const t of tickets) {
               if (!reqSet.has(String(t.id)) || t.ticketStatus !== OrderTicketStatus.CHECKED_IN) {
@@ -1650,15 +1673,18 @@ export class OrderBatchCheckInService {
               manager,
             );
 
+            const summary = this.summarizeTickets(tickets, booking.totalGuests);
             return {
               orderId: booking.id,
               orderCode: booking.bookingCode,
               orderStatus: booking.status,
               cleaningBuffer: cleaningRes,
-              summary: this.summarizeTickets(tickets),
+              summary,
               message: `Đã hoàn tất trả phòng lẻ và kích hoạt khoảng đệm dọn phòng 50 phút cho ${cleaningRes.affectedUnits
                 .map((u) => `P.${u.roomNumber}`)
-                .join(', ')}.`,
+                .join(', ')}. ${inHouseBefore - summary.inHouseGuestCount} khách rời đi, còn ${
+                summary.inHouseGuestCount
+              } khách ở ${summary.checkedInCount} phòng.`,
             };
           },
           { contextName: 'OrderBatchCheckInService.partialTicketCheckout' },
@@ -1691,7 +1717,7 @@ export class OrderBatchCheckInService {
       orderId: booking.id,
       orderCode: booking.bookingCode,
       orderStatus: departureRes.booking.status,
-      summary: this.summarizeTickets(refreshedTickets),
+      summary: this.summarizeTickets(refreshedTickets, booking.totalGuests),
       message: departureRes.message,
     };
   }
@@ -2008,7 +2034,25 @@ export class OrderBatchCheckInService {
     return map;
   }
 
-  summarizeTickets(tickets: BookingOrderTicket[]) {
+  /** Số khách đã đặt, số khách đã vào ở và số khách tối đa của từng phòng (cho màn hình check-in). */
+  private async buildTicketGuestInfo(tickets: BookingOrderTicket[], totalGuests: number) {
+    const booked = bookedRoomGuestsByTicket(tickets, totalGuests);
+    const limits = await loadRoomLimits(this.dataSource.manager, tickets, booked);
+    return (t: BookingOrderTicket) => {
+      const { guests = 0, children = 0 } = booked.get(String(t.id)) || {};
+      const limit = limits.get(String(t.id))!;
+      return {
+        bookedGuestCount: guests,
+        bookedChildrenCount: children,
+        checkedInGuestCount: t.checkedInGuestCount ?? null,
+        checkedInChildrenCount: t.checkedInChildrenCount ?? null,
+        maxGuestCount: limit.maxGuests,
+        maxAdultCount: limit.maxAdults,
+      };
+    };
+  }
+
+  summarizeTickets(tickets: BookingOrderTicket[], totalGuests: number) {
     let checkedInCount = 0;
     let waitingCleaningCount = 0;
     let pendingCheckInCount = 0;
@@ -2033,6 +2077,7 @@ export class OrderBatchCheckInService {
       }
     }
     return {
+      ...summarizeOrderGuests(tickets, totalGuests),
       totalTickets: tickets.length,
       totalActiveTickets: tickets.length - cancelledCount,
       checkedInCount,

@@ -16,6 +16,8 @@ import { BookingsModule } from '../bookings/bookings.module';
 import { FolioModule } from '../folio/folio.module';
 import { MailModule } from '../mail/mail.module';
 import { PromotionsModule } from '../promotions/promotions.module';
+import { ExtraGuestSurchargeModule } from '../extra-guest-surcharge/extra-guest-surcharge.module';
+import { CustomerWalletModule } from '../customer-wallet/customer-wallet.module';
 import { RedisModule } from '../redis/redis.module';
 import { RealtimeModule } from '../realtime/realtime.module';
 
@@ -27,6 +29,8 @@ import { RefundService } from './services/refund.service';
 import { BookingAbuseGuardService } from './services/booking-abuse-guard.service';
 import { MultiRoomInvoiceService } from './services/multi-room-invoice.service';
 import { RetryPaymentPricingReconcilerService } from './services/retry-payment-pricing-reconciler.service';
+import { RefundOrderService } from './services/refund-order.service';
+import { BookingRefundOrder } from './entities/booking-refund-order.entity';
 import { PendingRefundReconciliationWorkerService } from './services/pending-refund-reconciliation-worker.service';
 
 @Module({
@@ -39,6 +43,7 @@ import { PendingRefundReconciliationWorkerService } from './services/pending-ref
       BookingRoom,
       Room,
       BookingHold,
+      BookingRefundOrder,
     ]),
     InventoryModule,
     OutboxModule,
@@ -46,6 +51,8 @@ import { PendingRefundReconciliationWorkerService } from './services/pending-ref
     MailModule,
     forwardRef(() => BookingsModule),
     forwardRef(() => PromotionsModule),
+    CustomerWalletModule,
+    forwardRef(() => ExtraGuestSurchargeModule),
     RedisModule,
     RealtimeModule,
   ],
@@ -59,6 +66,7 @@ import { PendingRefundReconciliationWorkerService } from './services/pending-ref
     PaymentFinalizerService,
     PaymentReconciliationService,
     RefundService,
+    RefundOrderService,
     BookingAbuseGuardService,
     RetryPaymentPricingReconcilerService,
     PendingRefundReconciliationWorkerService,
@@ -72,6 +80,7 @@ import { PendingRefundReconciliationWorkerService } from './services/pending-ref
     PaymentFinalizerService,
     PaymentReconciliationService,
     RefundService,
+    RefundOrderService,
     BookingAbuseGuardService,
     RetryPaymentPricingReconcilerService,
     PendingRefundReconciliationWorkerService,

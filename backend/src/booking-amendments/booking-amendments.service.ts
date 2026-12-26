@@ -95,7 +95,9 @@ export class BookingAmendmentsService {
     const room = await this.dataSource.getRepository(Room).findOne({
       where: { id: String(currentRoomTypeId) },
     });
-    const pricePerNight = Number(room?.pricePerNight ?? 500000);
+    // Giữ hạng phòng đã đặt thì tính theo giá lúc đặt; chỉ đổi sang hạng khác mới dùng giá hiện tại của hạng đó
+    const bookedRoom = bookingRooms.find((r) => String(r.roomId) === String(currentRoomTypeId));
+    const pricePerNight = Number(bookedRoom?.pricePerNight ?? room?.pricePerNight ?? 500000);
     const newQty = Number(dto.newQuantity || booking.requestedRoomCount || 1);
 
     const oldTotalVnd = Math.round(Number(booking.estimatedTotal || oldNights.length * pricePerNight));

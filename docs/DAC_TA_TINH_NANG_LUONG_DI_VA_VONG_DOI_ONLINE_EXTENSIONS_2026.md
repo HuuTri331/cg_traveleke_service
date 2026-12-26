@@ -65,8 +65,8 @@ Trước đợt nâng cấp này, hệ thống Traveleke đã vận hành tốt 
   - Hoàn toàn tương thích ngược. Khi khách đặt phòng trên web/app, hệ thống vẫn trừ tồn kho tổng theo hạng phòng (`available_rooms`) thông qua `booking_holds` như cũ. Việc gán phòng vật lý diễn ra ở tầng điều hành bên dưới. Đặc biệt, khi hai lễ tân tranh chấp cùng một số phòng vật lý (`301`) dẫn đến lỗi `409 ROOM_UNIT_OCCUPIED`, giao dịch gán phòng bị từ chối nhưng **tuyệt đối không làm hủy hay giải phóng `booking_holds` đã cam kết (`COMMITTED`)** của đơn đặt phòng.
 - **Liên kết với Module Đặt phòng (`bookings`):**
   - Bổ sung cột phiên bản `version` trên bảng `bookings` để chống ghi đè mù (Optimistic Concurrency Control) khi nhiều người cùng cập nhật đơn, và bổ sung cổng chặn tại hàm Check-in của `BookingsService`.
-- **Liên kết với Module Giao việc & KPI (`guest-work` & `staff-kpi`):**
-  - Thời điểm lễ tân hoàn tất gán phòng sẵn sàng trước giờ khách đến và kết quả xử lý sự cố phòng (`room-incidents`) được kết nối làm bằng chứng cho tiêu chí chuẩn bị trước giờ đến (`PRE_ARRIVAL_PREP`) và xử lý khiếu nại (`COMPLIANCE_ACCURACY` / `COMPLAINT_RESOLUTION`).
+- **Liên kết với Module Giao việc (`guest-work`):**
+  - Thời điểm lễ tân gán phòng sẵn sàng và kết quả xử lý sự cố phòng (`room-incidents`) được lưu làm bằng chứng công việc. KPI lễ tân chỉ tính theo 4 tiêu chí: đặt phòng online, check-in, phục vụ lưu trú, check-out.
 
 ---
 
@@ -99,7 +99,7 @@ Trước đợt nâng cấp này, hệ thống Traveleke đã vận hành tốt 
 ### 3.4. Liên thông và tác động tới các Module cũ
 - **Liên kết với Module Phân công (`booking-assignment`):** Giữ nguyên người phụ trách gốc (`handled_by = A`) trong suốt thời gian ủy quyền tạm thời để không làm xáo trộn hạn ngạch phân công 40/120 phút, nhưng mọi sự kiện thực thi đều ghi rõ người làm thực tế là B. Nếu chuyển sang bàn giao vĩnh viễn (`transferPermanent`), hệ thống mới đổi `handled_by = B`, tăng `assignment_version` và đóng toàn bộ ủy quyền tạm thời cũ.
 - **Liên kết với Module Trò chuyện với khách (`guest-conversations`):** Trước đây chỉ kiểm tra quyền theo chủ đơn; nay `GuestConversationsService` truyền mã hành động `'MESSAGE'` qua chính sách kiểm soát để đảm bảo khi B đang nhận ủy quyền, A không thể nhắn tin chồng chéo gây hoang mang cho khách.
-- **Liên kết với Module Đánh giá & KPI (`staff-kpi` & `guest-staff-reviews`):** Nhờ lưu vết cặp `(executorId, coverageGrantId)` trên từng hành động, hệ thống KPI biết chính xác giai đoạn nào do A phục vụ, giai đoạn nào do B hỗ trợ để tính điểm SLA và phân bổ đánh giá sao của khách công bằng cho từng người.
+- **Liên kết với Module Đánh giá & KPI (`staff-kpi` & `guest-staff-reviews`):** Nhờ lưu vết cặp `(executorId, coverageGrantId)` trên từng hành động, hệ thống KPI biết chính xác giai đoạn nào do A phục vụ, giai đoạn nào do B hỗ trợ để cộng điểm đúng người và phân bổ đánh giá sao của khách công bằng cho từng người.
 
 ---
 

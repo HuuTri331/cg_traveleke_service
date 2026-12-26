@@ -22,6 +22,7 @@ import { UpdateBookingStatusDto } from './dto/update-booking-status.dto';
 import { Booking, BookingStatus } from './entities/booking.entity';
 import { BookingRoom } from './entities/booking-room.entity';
 import { BookingStatusLog } from './entities/booking-status-log.entity';
+import { loadCancellationRefundDetails } from '../cancellations/cancellation-refund-details';
 import { IdGeneratorService } from '../common/id/id-generator.service';
 import { logWithTrace } from '../observability/trace-logger';
 import { normalizePagination, buildPaginationMeta } from '../common/pagination';
@@ -33,7 +34,12 @@ import {
   deterministicSort,
 } from '../common/database/transaction-retry.helper';
 import { BookingAccessService } from './services/booking-access.service';
+import {
+  loadExtraGuestInvoiceViews,
+  type ExtraGuestInvoiceView,
+} from '../extra-guest-surcharge/extra-guest-invoice.view';
 import { assertBookingOperator } from './services/booking-operation-policy';
+import { GuestCountTicket, summarizeOrderGuests } from './services/stay-guest-count';
 import { BookingCoverageService } from '../booking-coverage/booking-coverage.service';
 import { BookingPresenceService } from '../booking-presence/booking-presence.service';
 import { InventoryService } from '../inventory/inventory.service';
@@ -86,6 +92,7 @@ const VALID_STATUS_TRANSITIONS: Record<string, string[]> = {
 };
 
 import { PaymentsService } from '../payments/payments.service';
+import { loadSurchargeRevenueTotals } from '../analytics/paid-extra-guest-surcharges';
 
 @Injectable()
 export class BookingsService {
@@ -318,6 +325,7 @@ export class BookingsService {
     const linesByBooking = new Map<string, Array<Record<string, any>>>();
     const ticketsByBooking = new Map<string, Array<Record<string, any>>>();
     const latestCancelByBooking = new Map<string, Record<string, any>>();
+    const cancellationsByBooking = new Map<string, Array<Record<string, unknown>>>();
     const serviceInvoicesByBooking = new Map<string, Array<Record<string, any>>>();
     const retryPricingByBooking = new Map<string, RetryPricingEvaluationResult>();
     let bundledPaidByBooking = new Map<string, BundledPaidServiceItemDto[]>();
@@ -328,6 +336,8 @@ export class BookingsService {
            r.id AS cancellationRequestId,
            r.booking_id AS bookingId,
            r.status AS cancellationStatus,
+           r.scope AS cancellationScope,
+           r.room_incident_id AS roomIncidentId,
            r.reason AS cancellationReason,
            r.requester_type AS cancellationRequesterType,
            r.requested_by AS cancellationRequestedBy,
@@ -348,12 +358,36 @@ export class BookingsService {
         bookingIds,
       );
       if (Array.isArray(cancelRows)) {
+        const details = await loadCancellationRefundDetails(
+          this.dataSource,
+          cancelRows.map((cr: Record<string, unknown>) => ({
+            id: String(cr.cancellationRequestId),
+            bookingId: String(cr.bookingId),
+          })),
+        );
         for (const cr of cancelRows) {
           const bKey = String(cr.bookingId);
+          const detail = details.get(String(cr.cancellationRequestId));
+          if (cr.cancellationStatus !== 'REJECTED' && detail) {
+            if (!cancellationsByBooking.has(bKey)) cancellationsByBooking.set(bKey, []);
+            cancellationsByBooking.get(bKey)!.push({
+              requestId: String(cr.cancellationRequestId),
+              status: cr.cancellationStatus,
+              scope: cr.cancellationScope,
+              roomIncidentId: cr.roomIncidentId ? String(cr.roomIncidentId) : null,
+              refundAmount: Math.round(Number(cr.cancellationRefundAmount || 0)),
+              refundProgress: detail.refundProgress,
+              tickets: detail.tickets,
+              requestedAt: cr.cancellationRequestedAt || null,
+            });
+          }
           if (!latestCancelByBooking.has(bKey)) {
             latestCancelByBooking.set(bKey, {
               cancellationRequestId: String(cr.cancellationRequestId),
               cancellationStatus: cr.cancellationStatus,
+              cancellationScope: cr.cancellationScope || 'FULL',
+              cancellationRoomIncidentId: cr.roomIncidentId ? String(cr.roomIncidentId) : null,
+              cancellationRefundProgress: detail?.refundProgress ?? null,
               cancellationReason: cr.cancellationReason || null,
               cancellationRequesterType: cr.cancellationRequesterType || null,
               cancellationRequestedBy: cr.cancellationRequestedBy ? String(cr.cancellationRequestedBy) : null,
@@ -369,6 +403,27 @@ export class BookingsService {
         }
       }
     } catch {}
+
+    // Nhân viên hỗ trợ đơn nhiều vé là thông tin điều phối nội bộ, chỉ trả cho nhân sự khách sạn.
+    const supportStaffByBooking = new Map<string, { id: string; name: string | null }>();
+    if (!redactCustomerRoomBeforeCheckIn) {
+      try {
+        const supportRows = await this.dataSource.query(
+          `SELECT s.booking_id AS bookingId, s.staff_user_id AS supportStaffId, u.full_name AS supportStaffName
+           FROM booking_support_staff s
+           JOIN users u ON u.id = s.staff_user_id
+           WHERE s.booking_id IN (${ph}) AND s.status = 'ACTIVE'`,
+          bookingIds,
+        );
+        for (const sr of Array.isArray(supportRows) ? supportRows : []) {
+          if (!sr.supportStaffId) continue;
+          supportStaffByBooking.set(String(sr.bookingId), {
+            id: String(sr.supportStaffId),
+            name: sr.supportStaffName || null,
+          });
+        }
+      } catch {}
+    }
 
     try {
       const lineRows = await this.dataSource.query(
@@ -417,6 +472,8 @@ export class BookingsService {
            t.arrived_waiting_at AS arrivedWaitingAt,
            t.checked_in_at AS checkedInAt,
            t.checked_out_at AS checkedOutAt,
+           t.checked_in_guest_count AS checkedInGuestCount,
+           t.checked_in_children_count AS checkedInChildrenCount,
            ru.housekeeping_state AS unitHousekeepingState,
            ru.cleaning_expected_ready_at AS unitCleaningExpectedReadyAt
          FROM booking_order_tickets t
@@ -561,6 +618,13 @@ export class BookingsService {
       }
     } catch {}
 
+    let extraGuestInvoices = new Map<string, ExtraGuestInvoiceView[]>();
+    try {
+      extraGuestInvoices = await loadExtraGuestInvoiceViews(this.dataSource.manager, bookingIds);
+    } catch (err) {
+      console.error('Không tải được phiếu phụ thu khách ở thêm:', (err as Error)?.message);
+    }
+
     if (this.retryPricingReconciler) {
       const evalNow = new Date();
       for (const row of rows) {
@@ -666,6 +730,7 @@ export class BookingsService {
       const ticketSummary =
         tickets.length > 0
           ? {
+              ...summarizeOrderGuests(tickets as GuestCountTicket[], row.totalGuests),
               totalTickets: tickets.length,
               totalActiveTickets: tickets.length - cancelledCount,
               checkedInCount,
@@ -690,6 +755,9 @@ export class BookingsService {
         ...(latestCancel || {
           cancellationRequestId: null,
           cancellationStatus: null,
+          cancellationScope: null,
+          cancellationRoomIncidentId: null,
+          cancellationRefundProgress: null,
           cancellationReason: null,
           cancellationRequesterType: null,
           cancellationRequestedBy: null,
@@ -708,8 +776,13 @@ export class BookingsService {
         roomSummaryLabel,
         bookingLines: lines,
         orderTickets: tickets,
+        ...(redactCustomerRoomBeforeCheckIn
+          ? {}
+          : { supportStaff: supportStaffByBooking.get(bKey) || null }),
+        ticketCancellations: cancellationsByBooking.get(bKey) || [],
         ticketSummary,
         inStayServiceInvoices: serviceInvoicesByBooking.get(bKey) || [],
+        extraGuestInvoices: extraGuestInvoices.get(bKey) || [],
         bundledPaidServices: bundledPaidByBooking.get(bKey) || [],
       };
     });
@@ -1192,7 +1265,7 @@ export class BookingsService {
 
     // P1-08: Tổng hợp phân hạng phòng (VIP/STANDARD) trên toàn bộ booking_rooms, không chỉ lấy phòng đầu tiên
     const bookedRooms = await this.dataSource.query(
-      `SELECT r.id, r.name, r.price_per_night AS pricePerNight, r.service_tier AS serviceTier
+      `SELECT r.id, r.name, br.price_per_night AS pricePerNight, r.service_tier AS serviceTier
        FROM booking_rooms br
        INNER JOIN rooms r ON r.id = br.room_id
        WHERE br.booking_id = ?`,
@@ -1616,7 +1689,7 @@ export class BookingsService {
         COALESCE(SUM(estimated_total), 0) AS estimatedGrossBookingValue,
         COALESCE(SUM(CASE WHEN status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'NO_SHOW', 'CLOSED_NO_SHOW') THEN estimated_total ELSE 0 END), 0) AS bookedSales,
         COALESCE(SUM(CASE WHEN status IN ('CHECKED_IN', 'COMPLETED') THEN estimated_total ELSE 0 END), 0) AS realizedRevenue,
-        COALESCE(SUM(CASE WHEN (booking_source IS NULL OR booking_source = 'WEBSITE') AND status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'NO_SHOW', 'CLOSED_NO_SHOW') THEN estimated_total ELSE 0 END), 0) AS websiteSales
+        COALESCE(SUM(CASE WHEN status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'NO_SHOW', 'CLOSED_NO_SHOW') THEN estimated_total ELSE 0 END), 0) AS websiteSales
       FROM bookings ${hotelWhere}
     `, params);
 
@@ -1646,6 +1719,11 @@ export class BookingsService {
         AND YEAR(pt.created_at) = YEAR(CURRENT_DATE())
         ${isEmployee ? `AND b.hotel_id IN (SELECT hotel_id FROM hotel_staff WHERE staff_user_id = ? AND status = 'ACTIVE')` : ''}
     `, params);
+
+    const surcharge = await loadSurchargeRevenueTotals(
+      this.dataSource,
+      isEmployee ? String(actor!.id) : null,
+    );
 
     const [hotelCount] = await this.dataSource.query(`
       SELECT COUNT(*) AS total FROM hotels WHERE deleted_at IS NULL
@@ -1677,183 +1755,16 @@ export class BookingsService {
         paymentExpiredBookings: Number(bookingStats?.paymentExpiredBookings || 0),
         noShowBookings: Number(bookingStats?.noShowBookings || 0),
         closedNoShowBookings: Number(bookingStats?.closedNoShowBookings || 0),
-        totalRevenue: Number(revenueStats?.totalRevenue || 0),
-        cashCollected: Number(revenueStats?.totalRevenue || 0),
-        estimatedGrossBookingValue: Number(salesAttribution?.estimatedGrossBookingValue || 0),
-        bookedSales: Number(salesAttribution?.bookedSales || 0),
-        realizedRevenue: Number(salesAttribution?.realizedRevenue || 0),
-        websiteSales: Number(salesAttribution?.websiteSales || 0),
+        // Các khoản tiền dưới đây đã gồm phụ thu khách ở thêm mà khách đã trả
+        totalRevenue: Number(revenueStats?.totalRevenue || 0) + surcharge.total,
+        cashCollected: Number(revenueStats?.totalRevenue || 0) + surcharge.total,
+        surchargeCollected: surcharge.total,
+        estimatedGrossBookingValue: Number(salesAttribution?.estimatedGrossBookingValue || 0) + surcharge.total,
+        bookedSales: Number(salesAttribution?.bookedSales || 0) + surcharge.booked,
+        realizedRevenue: Number(salesAttribution?.realizedRevenue || 0) + surcharge.realized,
+        websiteSales: Number(salesAttribution?.websiteSales || 0) + surcharge.booked,
         monthlyBookings: Number(monthlyStats?.monthlyBookings || 0),
-        monthlyRevenue: Number(monthlyRevenueStats?.monthlyRevenue || 0),
-      },
-    };
-  }
-
-  /**
-   * Kiểm tra quan hệ quản lý trực tiếp giữa Manager và Staff trong cùng khách sạn
-   */
-  async isManagerOfUser(managerUserId: string | number, targetUserId: string | number): Promise<boolean> {
-    const rows = await this.dataSource.query(
-      `SELECT m.id 
-       FROM hotel_staff m
-       INNER JOIN hotel_staff s ON s.hotel_id = m.hotel_id
-       WHERE m.staff_user_id = ? AND m.staff_role = 'MANAGER' AND m.status = 'ACTIVE'
-         AND s.staff_user_id = ? AND s.status = 'ACTIVE'
-       LIMIT 1`,
-      [managerUserId, targetUserId],
-    );
-    return Array.isArray(rows) && rows.length > 0;
-  }
-
-  /**
-   * Section 18 & 21: Báo cáo hiệu suất & KPI Lễ tân
-   * Tách rõ: Doanh số trực tiếp (Walk-in/Phone) vs Booking phục vụ (Web/OTA) vs Dịch vụ bán thêm (Upsell)
-   */
-  async getStaffPerformance(staffUserId: string, actorUser?: User, hotelId?: string) {
-    if (actorUser && actorUser.role !== 'ADMIN') {
-      if (hotelId) {
-        const [targetInHotel] = await this.dataSource.query(
-          `SELECT id FROM hotel_staff WHERE hotel_id = ? AND staff_user_id = ? AND status = 'ACTIVE' LIMIT 1`,
-          [hotelId, staffUserId],
-        );
-        if (!targetInHotel) {
-          throw new ForbiddenException('Nhân sự được tra cứu không thuộc biên chế đang hoạt động tại khách sạn này.');
-        }
-      }
-      if (String(actorUser.id) !== String(staffUserId)) {
-        if (hotelId) {
-          const [mgrInHotel] = await this.dataSource.query(
-            `SELECT id FROM hotel_staff WHERE hotel_id = ? AND staff_user_id = ? AND staff_role = 'MANAGER' AND status = 'ACTIVE' LIMIT 1`,
-            [hotelId, actorUser.id],
-          );
-          if (!mgrInHotel) {
-            throw new ForbiddenException('Chỉ Quản lý của khách sạn này mới có quyền xem báo cáo hiệu suất nhân viên.');
-          }
-        } else {
-          const isMgr = await this.isManagerOfUser(actorUser.id, staffUserId);
-          if (!isMgr) {
-            throw new ForbiddenException(
-              'Bạn chỉ có thể xem báo cáo hiệu suất của chính mình hoặc của nhân viên dưới quyền.',
-            );
-          }
-        }
-      } else if (hotelId) {
-        const [selfInHotel] = await this.dataSource.query(
-          `SELECT id FROM hotel_staff WHERE hotel_id = ? AND staff_user_id = ? AND status = 'ACTIVE' LIMIT 1`,
-          [hotelId, actorUser.id],
-        );
-        if (!selfInHotel) {
-          throw new ForbiddenException('Bạn không thuộc nhân sự đang hoạt động tại khách sạn này.');
-        }
-      }
-    }
-
-    const isScopedEmployee = Boolean(actorUser && actorUser.role === 'EMPLOYEE');
-    const bookingHotelScopeSql = hotelId
-      ? ' AND hotel_id = ?'
-      : isScopedEmployee
-      ? ` AND hotel_id IN (SELECT hotel_id FROM hotel_staff WHERE staff_user_id = ? AND status = 'ACTIVE')`
-      : '';
-    const bookingHotelScopeParams = hotelId ? [hotelId] : isScopedEmployee ? [actorUser!.id] : [];
-
-    // 1. Operational Volume (P1-16: Tính lịch sử phục vụ theo assignment history + sự kiện check-in/out thực tế, tránh mất công A khi chuyển sang B)
-    const [operationalVolume] = await this.dataSource.query(
-      `
-      SELECT
-        COUNT(DISTINCT b.id) AS totalHandledBookings,
-        COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED') THEN b.estimated_total ELSE 0 END), 0) AS handledVolumeAmount,
-        SUM(CASE WHEN b.status IN ('CHECKED_IN', 'COMPLETED') AND COALESCE(b.check_in_confirmed_by, b.handled_by) = ? THEN 1 ELSE 0 END) AS checkedInCount,
-        SUM(CASE WHEN b.status = 'COMPLETED' AND COALESCE(b.check_out_confirmed_by, b.handled_by) = ? THEN 1 ELSE 0 END) AS completedCount
-      FROM bookings b
-      WHERE (
-        b.handled_by = ?
-        OR b.check_in_confirmed_by = ?
-        OR b.check_out_confirmed_by = ?
-        OR EXISTS (SELECT 1 FROM booking_assignments ba WHERE ba.booking_id = b.id AND ba.staff_user_id = ?)
-        OR EXISTS (SELECT 1 FROM booking_presence_events bpe WHERE bpe.booking_id = b.id AND bpe.actor_id = ?)
-      )${bookingHotelScopeSql.replace(/hotel_id/g, 'b.hotel_id')}
-      `,
-      [
-        staffUserId,
-        staffUserId,
-        staffUserId,
-        staffUserId,
-        staffUserId,
-        staffUserId,
-        staffUserId,
-        ...bookingHotelScopeParams,
-      ],
-    );
-
-    // 3. Service Upsells (Yêu cầu dịch vụ giao cho lễ tân xử lý / bán thêm trong phạm vi khách sạn)
-    const [serviceUpsell] = await this.dataSource.query(
-      `
-      SELECT
-        COUNT(*) AS totalServiceRequests,
-        SUM(CASE WHEN sr.status IN ('COMPLETED', 'CONFIRMED') THEN 1 ELSE 0 END) AS completedServicesCount,
-        COALESCE(SUM(CASE WHEN sr.status IN ('COMPLETED', 'CONFIRMED') THEN sr.total_price ELSE 0 END), 0) AS completedServiceAmount,
-        SUM(CASE WHEN sr.is_sla_breached = 1 THEN 1 ELSE 0 END) AS slaBreachedCount
-      FROM service_requests sr
-      INNER JOIN bookings b ON b.id = sr.booking_id
-      WHERE sr.assigned_to = ?${
-        hotelId
-          ? ' AND b.hotel_id = ?'
-          : isScopedEmployee
-          ? ` AND b.hotel_id IN (SELECT hotel_id FROM hotel_staff WHERE staff_user_id = ? AND status = 'ACTIVE')`
-          : ''
-      }
-      `,
-      [staffUserId, ...bookingHotelScopeParams],
-    );
-
-    // 4. Shift & Attendance (P1-15: Dùng đúng enum ACTIVE/COMPLETED/SCHEDULED của staff_shifts, tương thích ngược OPEN/CLOSED)
-    const [shiftStats] = await this.dataSource.query(
-      `
-      SELECT
-        COUNT(*) AS totalShifts,
-        SUM(CASE WHEN status IN ('COMPLETED', 'CLOSED') THEN 1 ELSE 0 END) AS closedShifts,
-        SUM(CASE WHEN status IN ('ACTIVE', 'OPEN') THEN 1 ELSE 0 END) AS openShifts,
-        SUM(CASE WHEN status = 'SCHEDULED' THEN 1 ELSE 0 END) AS scheduledShifts,
-        COALESCE(SUM(cash_variance), 0) AS totalCashVariance
-      FROM staff_shifts
-      WHERE staff_user_id = ?${bookingHotelScopeSql}
-      `,
-      [staffUserId, ...bookingHotelScopeParams],
-    );
-
-    // 5. Thông tin nhân viên
-    const [staffInfo] = await this.dataSource.query(
-      `SELECT id, full_name AS fullName, email, role, phone FROM users WHERE id = ? LIMIT 1`,
-      [staffUserId],
-    );
-
-    const totalRequests = Number(serviceUpsell?.totalServiceRequests || 0);
-    const completedServices = Number(serviceUpsell?.completedServicesCount || 0);
-    const slaBreached = Number(serviceUpsell?.slaBreachedCount || 0);
-
-    return {
-      staff: staffInfo ?? { id: staffUserId },
-      operations: {
-        totalHandledBookings: Number(operationalVolume?.totalHandledBookings || 0),
-        handledVolumeAmount: Number(operationalVolume?.handledVolumeAmount || 0),
-        checkedInCount: Number(operationalVolume?.checkedInCount || 0),
-        completedCount: Number(operationalVolume?.completedCount || 0),
-      },
-      services: {
-        totalRequests,
-        completedCount: completedServices,
-        totalUpsellAmount: Number(serviceUpsell?.completedServiceAmount || 0),
-        slaBreachedCount: slaBreached,
-        onTimeRate:
-          totalRequests > 0
-            ? Math.max(0, Math.round(((completedServices - slaBreached) / totalRequests) * 100))
-            : 100,
-      },
-      shifts: {
-        totalShifts: Number(shiftStats?.totalShifts || 0),
-        closedShifts: Number(shiftStats?.closedShifts || 0),
-        openShifts: Number(shiftStats?.openShifts || 0),
-        totalCashVariance: Number(shiftStats?.totalCashVariance || 0),
+        monthlyRevenue: Number(monthlyRevenueStats?.monthlyRevenue || 0) + surcharge.thisMonth,
       },
     };
   }

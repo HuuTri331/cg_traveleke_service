@@ -11,9 +11,14 @@ import {
 import {
   doesDirectDiscountMatchRoomNight,
   doesDirectDiscountMatchServiceLine,
-  isPaymentMomentInsideCampaignWindow,
   isPublishedCampaignAvailableForDirectQuote,
 } from './pre-payment-direct-discount-policy';
+import { capRoomNightDiscount } from './room-rental-promotion-policy';
+import {
+  CHILD_UNDER_AGE,
+  resolveRoomCapacity,
+  splitGuestsAcrossRooms,
+} from '../rooms/room-occupancy-policy';
 
 export function toLocalHotelDate(input: Date | string, timeZone = 'Asia/Ho_Chi_Minh'): string {
   if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.trim())) {
@@ -115,9 +120,6 @@ export function affectsServiceCharge(c: Partial<PromotionCampaign>): boolean {
   return c.chargeComponentType === ChargeComponentType.SERVICE_ITEM;
 }
 
-export const MAX_PROMOTION_DISCOUNT_PERCENT_EXCLUSIVE = 70;
-export const MIN_CAMPAIGN_DURATION_MS = 24 * 60 * 60 * 1000; // Tối thiểu 1 ngày (24 giờ)
-
 /**
  * Xác định xem tại thời điểm `atTime` (thời điểm khách gửi tạo đơn hàng),
  * chương trình giảm giá có đang còn trong thời hạn hiệu lực để áp dụng không.
@@ -186,7 +188,7 @@ export function wasOrderCreatedBeforeCampaignEnd(
 export function hasCampaignStarted(
   campaign: Pick<
     Partial<PromotionCampaign>,
-    'stayStartDate' | 'chargeComponentType' | 'serviceStartHour' | 'bookableStartAt' | 'hotelTimezone' | 'packageConfig' | 'discountValue'
+    'stayStartDate' | 'bookableStartAt' | 'hotelTimezone'
   >,
   now: Date = new Date(),
 ): boolean {
@@ -202,31 +204,33 @@ export function hasCampaignStarted(
   const tz = campaign.hotelTimezone || 'Asia/Ho_Chi_Minh';
   const todayLocal = toLocalHotelDate(now, tz);
 
-  if (todayLocal > startDate) return true;
-  if (todayLocal < startDate) return false;
+  return todayLocal >= startDate;
+}
 
-  // todayLocal === startDate: nếu chỉ giảm dịch vụ theo khung giờ bắt đầu > 0h trong ngày thì kiểm tra giờ hiện tại
-  const isServiceOnlyWithStartHour =
-    !affectsRoomCharge(campaign) &&
-    affectsServiceCharge(campaign) &&
-    campaign.serviceStartHour !== null &&
-    campaign.serviceStartHour !== undefined &&
-    Number(campaign.serviceStartHour) > 0;
+/** Hôm nay (theo lịch khách sạn) đã tới ngày bắt đầu đợt giảm giá chưa. Chưa tới thì chưa cộng tiền bù. */
+export function hasCampaignBenefitPeriodStarted(
+  campaign: Pick<Partial<PromotionCampaign>, 'stayStartDate' | 'hotelTimezone'>,
+  now: Date = new Date(),
+): boolean {
+  const startDate = String(campaign.stayStartDate || '').trim();
+  if (!startDate) return false;
+  return toLocalHotelDate(now, campaign.hotelTimezone || 'Asia/Ho_Chi_Minh') >= startDate;
+}
 
-  if (isServiceOnlyWithStartHour) {
-    const hourParts = new Intl.DateTimeFormat('en-GB', {
-      timeZone: tz,
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(now);
-    const h = parseInt(hourParts.find((p) => p.type === 'hour')?.value || '0', 10);
-    const m = parseInt(hourParts.find((p) => p.type === 'minute')?.value || '0', 10);
-    const currentDecimalHour = h + m / 60;
-    return currentDecimalHour >= Number(campaign.serviceStartHour);
-  }
-
-  return true;
+/**
+ * Thời điểm `at` có trước lúc chương trình thật sự chạy hay không.
+ * Lúc chạy = ngày bắt đầu đợt, hoặc lúc quản lý bật chương trình nếu bật muộn hơn ngày bắt đầu.
+ */
+export function isBeforeCampaignBenefitStart(
+  at: Date,
+  campaign: Pick<
+    Partial<PromotionCampaign>,
+    'stayStartDate' | 'hotelTimezone' | 'publishedAt' | 'approvedAt' | 'createdAt'
+  >,
+): boolean {
+  if (!hasCampaignBenefitPeriodStarted(campaign, at)) return true;
+  const published = campaign.publishedAt || campaign.approvedAt || campaign.createdAt;
+  return Boolean(published) && at.getTime() < new Date(published as Date).getTime();
 }
 
 /**
@@ -256,8 +260,14 @@ export interface CampaignConflictItem {
   reason: string;
 }
 
+/** "2026-12-20" -> "20/12/2026" */
+function formatDateVi(date: string): string {
+  return date.split('-').reverse().join('/');
+}
+
 /**
- * Section 7 / INV-P05: Detect overlapping campaigns on the same charge component, target and time slice.
+ * Hai chương trình CÙNG LOẠI (cùng giảm giá thuê phòng, hoặc cùng giảm giá dịch vụ) không được trùng ngày nào,
+ * kể cả khi áp dụng cho hạng phòng hay dịch vụ khác nhau. Hai chương trình KHÁC LOẠI được chạy song song.
  */
 export function detectCampaignConflicts(
   candidate: Partial<PromotionCampaign>,
@@ -271,54 +281,18 @@ export function detectCampaignConflicts(
     if (candidate.id && String(ex.id) === String(candidate.id)) continue;
     if (String(ex.hotelId) !== String(candidate.hotelId)) continue;
     if (!(startA < ex.stayEndExclusiveDate && endA > ex.stayStartDate)) continue;
-    // PP-P1-10: COMBINABLE_INDEPENDENT only applies when at least one campaign is an INDEPENDENT_BENEFIT
-    // that does not discount the same monetary charge component (never bypasses two ROOM_NIGHT or two SERVICE_ITEM campaigns).
-    if (
-      candidate.combinabilityPolicy === 'COMBINABLE_INDEPENDENT' &&
-      ex.combinabilityPolicy === 'COMBINABLE_INDEPENDENT' &&
-      (candidate.chargeComponentType === ChargeComponentType.INDEPENDENT_BENEFIT ||
-        ex.chargeComponentType === ChargeComponentType.INDEPENDENT_BENEFIT) &&
-      candidate.chargeComponentType !== ex.chargeComponentType
-    ) {
-      continue;
-    }
 
-    if (affectsRoomCharge(candidate) && affectsRoomCharge(ex)) {
-      const tA = effectiveRoomTargets(candidate);
-      const tB = effectiveRoomTargets(ex);
-      const roomOverlap =
-        tA.all || tB.all || [...tA.ids].some((id) => tB.ids.has(id));
-      if (roomOverlap) {
-        conflicts.push({
-          conflictingCampaignId: String(ex.id),
-          conflictingCode: ex.code,
-          conflictingName: ex.name,
-          reason: `Trùng dòng tiền phòng (ROOM_NIGHT) với chương trình "${ex.name}" (${ex.code}) trong khoảng [${ex.stayStartDate}, ${ex.stayEndExclusiveDate})`,
-        });
-      }
-    }
+    const bothRoom = affectsRoomCharge(candidate) && affectsRoomCharge(ex);
+    const bothService = affectsServiceCharge(candidate) && affectsServiceCharge(ex);
+    if (!bothRoom && !bothService) continue;
 
-    if (affectsServiceCharge(candidate) && affectsServiceCharge(ex)) {
-      const sA = effectiveServiceTargets(candidate);
-      const sB = effectiveServiceTargets(ex);
-      const svcOverlap =
-        sA.all || sB.all || [...sA.ids].some((id) => sB.ids.has(id));
-      if (!svcOverlap) continue;
-
-      const hStartA = candidate.serviceStartHour ?? 0;
-      const hEndA = candidate.serviceEndHour ?? 24;
-      const hStartB = ex.serviceStartHour ?? 0;
-      const hEndB = ex.serviceEndHour ?? 24;
-      // Half-open hour slice [startHour, endHour): [14,17) and [17,19) do NOT overlap (B16)
-      if (hStartA < hEndB && hEndA > hStartB) {
-        conflicts.push({
-          conflictingCampaignId: String(ex.id),
-          conflictingCode: ex.code,
-          conflictingName: ex.name,
-          reason: `Trùng dịch vụ và khung giờ [${hStartA}:00, ${hEndA}:00) với chương trình "${ex.name}" (${ex.code})`,
-        });
-      }
-    }
+    const lastDay = addDaysToDateStr(ex.stayEndExclusiveDate, -1);
+    conflicts.push({
+      conflictingCampaignId: String(ex.id),
+      conflictingCode: ex.code,
+      conflictingName: ex.name,
+      reason: `Trùng lịch với chương trình ${bothRoom ? 'giảm giá thuê phòng' : 'giảm giá dịch vụ'} "${ex.name}" (${formatDateVi(ex.stayStartDate)} – ${formatDateVi(lastDay)})`,
+    });
   }
   return conflicts;
 }
@@ -356,9 +330,7 @@ export function computeSingleRoomNightDiscount(
     rawDiscount = pct > 0 ? Math.round((baseRate * pct) / 100) : Math.round(Number(campaign.discountValue || 0));
   }
 
-  if (campaign.maxDiscountPerNight !== null && campaign.maxDiscountPerNight !== undefined) {
-    rawDiscount = Math.min(rawDiscount, Math.round(Number(campaign.maxDiscountPerNight)));
-  }
+  rawDiscount = capRoomNightDiscount(baseRate, campaign.discountType, rawDiscount);
 
   return Math.max(0, Math.min(rawDiscount, maxPossibleReduction));
 }
@@ -382,7 +354,6 @@ export function computeNightlyQuote(params: {
   const checkOutLocalDate = toLocalHotelDate(params.checkOutAt, tz);
   const nights = enumerateStayNights(checkInLocalDate, checkOutLocalDate);
   const qty = Math.max(1, Number(params.roomQuantity || 1));
-  const guests = Math.max(1, Number(params.totalGuests || 1));
   const baseRate = Math.round(Number(params.baseRatePerNight));
   const baseTotal = baseRate * qty * nights.length;
   const orderMoment = params.orderCreatedAt ? new Date(params.orderCreatedAt) : null;
@@ -401,9 +372,6 @@ export function computeNightlyQuote(params: {
       return false;
     }
     if (params.forExistingBooking && !c.existingBookingsEligible) return false;
-    if (nights.length < Number(c.minNights || 1)) return false;
-    if (qty < Number(c.minRooms || 1)) return false;
-    if (guests < Number(c.minGuests || 1)) return false;
     if (baseTotal < Number(c.minOrderAmount || 0)) return false;
     const hasQuotas = (c.packageConfig?.includedQuotas || []).some((q) => Number(q.quantity || 0) > 0);
     if (
@@ -431,11 +399,7 @@ export function computeNightlyQuote(params: {
 
     for (const c of eligibleCampaigns) {
       if (
-        !doesDirectDiscountMatchRoomNight({
-          campaign: c,
-          nightDate,
-          orderMoment: params.forExistingBooking ? null : orderMoment,
-        })
+        !doesDirectDiscountMatchRoomNight({ campaign: c, nightDate })
       ) {
         continue;
       }
@@ -443,10 +407,6 @@ export function computeNightlyQuote(params: {
       let nightDisc = perRoomDisc * qty;
 
       const alreadyUsed = campaignUsedTotals.get(String(c.id)) || 0;
-      if (c.maxDiscountPerBooking !== null && c.maxDiscountPerBooking !== undefined) {
-        const remainingCap = Math.max(0, Math.round(Number(c.maxDiscountPerBooking)) - alreadyUsed);
-        nightDisc = Math.min(nightDisc, remainingCap);
-      }
       if (c.budgetTotal !== null && c.budgetTotal !== undefined) {
         const availBudget =
           Math.round(Number(c.budgetTotal)) -
@@ -490,14 +450,13 @@ export function computeNightlyQuote(params: {
     });
   }
 
-  // PP-P1-06 / B40 / PIT-17: Include quota-only package campaigns that match the stay or payment window even when monetary discount is 0
+  // PP-P1-06 / B40 / PIT-17: Include quota-only package campaigns that match the stay nights even when monetary discount is 0
   for (const c of eligibleCampaigns) {
     const hasQuotas = (c.packageConfig?.includedQuotas || []).some((q) => Number(q.quantity || 0) > 0);
     if (
       hasQuotas &&
       !lineCampaignTotals.has(String(c.id)) &&
-      (nights.some((nd) => nd >= c.stayStartDate && nd < c.stayEndExclusiveDate) ||
-        (!params.forExistingBooking && isPaymentMomentInsideCampaignWindow(c, orderMoment)))
+      nights.some((nightDate) => doesDirectDiscountMatchRoomNight({ campaign: c, nightDate }))
     ) {
       lineCampaignTotals.set(String(c.id), 0);
     }
@@ -552,7 +511,7 @@ export function computeNightlyQuote(params: {
 }
 
 /**
- * PP-P1-02 / PIT-16: Computes time-sliced service item discount (e.g. Spa 14:00-17:00 20% off).
+ * Tính giảm giá dịch vụ trả phí theo ngày diễn ra chương trình.
  */
 export function computeServiceItemPricing(params: {
   hotelId: string;
@@ -570,15 +529,6 @@ export function computeServiceItemPricing(params: {
   const tz = params.hotelTimezone || 'Asia/Ho_Chi_Minh';
   const usageDate = toLocalHotelDate(params.usageAt, tz);
   const dt = new Date(params.usageAt);
-  const hourParts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: tz,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(dt);
-  const h = parseInt(hourParts.find((p) => p.type === 'hour')?.value || '0', 10);
-  const m = parseInt(hourParts.find((p) => p.type === 'minute')?.value || '0', 10);
-  const usageDecimalHour = h + m / 60;
 
   const qty = Math.max(1, Number(params.quantity || 1));
   const baseUnit = Math.max(0, Math.round(Number(params.baseUnitPrice || 0)));
@@ -618,8 +568,6 @@ export function computeServiceItemPricing(params: {
       !doesDirectDiscountMatchServiceLine({
         campaign: c,
         usageDate,
-        usageDecimalHour,
-        orderMoment,
         stayNights: params.stayNights,
         isPreBookingInvoice: params.isPreBookingInvoice,
       })
@@ -630,11 +578,6 @@ export function computeServiceItemPricing(params: {
     const sTargets = effectiveServiceTargets(c);
     if (!sTargets.all && !sTargets.ids.has(String(params.serviceId))) continue;
 
-    if (!params.isPreBookingInvoice) {
-      const startH = c.serviceStartHour ?? 0;
-      const endH = c.serviceEndHour ?? 24;
-      if (!(usageDecimalHour >= startH && usageDecimalHour < endH)) continue;
-    }
     if (Number(c.minOrderAmount || 0) > 0 && grossTotal < Number(c.minOrderAmount || 0)) continue;
     if (!hasRemainingCampaignBudget(c, 1)) continue;
 
@@ -646,17 +589,13 @@ export function computeServiceItemPricing(params: {
         ? Number(c.packageConfig.serviceDiscountValue || 0)
         : Number(c.discountValue || 0);
 
-    let disc = 0;
-    if (svcDiscountType === PromotionDiscountType.PERCENT) {
-      disc = Math.round((grossTotal * svcDiscountValue) / 100);
-    } else {
-      disc = Math.round(svcDiscountValue * qty);
-    }
-    if (c.maxDiscountPerBooking !== null && c.maxDiscountPerBooking !== undefined && Number(c.maxDiscountPerBooking) > 0) {
-      disc = Math.min(disc, Math.round(Number(c.maxDiscountPerBooking)));
-    }
-    const maxReduction = Math.max(0, grossTotal - Math.round(Number(c.floorPrice || 0)) * qty);
-    disc = Math.max(0, Math.min(disc, maxReduction));
+    // Tính tiền giảm của 1 suất trước, rồi nhân với số suất khách phải trả tiền.
+    const rawUnitDiscount =
+      svcDiscountType === PromotionDiscountType.PERCENT
+        ? Math.round((baseUnit * svcDiscountValue) / 100)
+        : Math.round(svcDiscountValue);
+    const maxUnitDiscount = Math.max(0, baseUnit - Math.round(Number(c.floorPrice || 0)));
+    const disc = Math.max(0, Math.min(rawUnitDiscount, maxUnitDiscount)) * qty;
     if (disc > bestDiscount) {
       bestDiscount = disc;
       chosenCampaign = c;
@@ -689,6 +628,7 @@ export function validateRoomGuestCapacity(params: {
     name?: string | null;
     maxAdults?: number | null;
     maxChildren?: number | null;
+    maxGuests?: number | null;
   };
   roomCount: number;
   totalGuests?: number;
@@ -736,9 +676,10 @@ export function validateRoomGuestCapacity(params: {
   let maxChildrenExtra: number | null = null;
 
   if (hasCapacitySpec) {
-    maxAdultsTotal = Number(params.room.maxAdults) * qty;
+    const capacity = resolveRoomCapacity(params.room);
+    maxAdultsTotal = capacity.maxAdults * qty;
     maxChildrenExtra = Math.max(0, Number(params.room.maxChildren ?? 0)) * qty;
-    const maxCombined = maxAdultsTotal + maxChildrenExtra;
+    const maxCombined = capacity.maxGuests * qty;
     const roomLabel = params.room.name || `#${params.room.id}`;
 
     if (adults > maxAdultsTotal) {
@@ -749,6 +690,11 @@ export function validateRoomGuestCapacity(params: {
     if (resolvedTotalGuests > maxCombined) {
       throw new BadRequestException(
         `Vượt sức chứa lưu trú: ${qty} phòng "${roomLabel}" nhận tối đa ${maxAdultsTotal} người lớn và ${maxChildrenExtra} trẻ em (tổng tối đa ${maxCombined} khách, hiện chọn ${adults} người lớn + ${children} trẻ em). Vui lòng đặt thêm phòng.`,
+      );
+    }
+    if (!splitGuestsAcrossRooms(adults, children, qty, capacity)) {
+      throw new BadRequestException(
+        `Trẻ dưới ${CHILD_UNDER_AGE} tuổi phải ở cùng phòng với người lớn: ${adults} người lớn không kèm đủ ${children} trẻ em trong ${qty} phòng "${roomLabel}". Vui lòng giảm số phòng hoặc thêm người lớn.`,
       );
     }
   }

@@ -109,30 +109,6 @@ export class BookingsController {
   }
 
   // ================================
-  // HIỆU SUẤT & KPI LỄ TÂN (Sales Attribution / Operations)
-  // ================================
-  @Get('performance/me')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN', 'EMPLOYEE')
-  getMyPerformance(
-    @CurrentUser() user: User,
-    @Query('hotelId') hotelId?: string,
-  ) {
-    return this.bookingsService.getStaffPerformance(user.id, user, hotelId);
-  }
-
-  @Get('performance/staff/:staffId')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN', 'EMPLOYEE')
-  getStaffPerformance(
-    @Param('staffId') staffId: string,
-    @CurrentUser() user: User,
-    @Query('hotelId') hotelId?: string,
-  ) {
-    return this.bookingsService.getStaffPerformance(staffId, user, hotelId);
-  }
-
-  // ================================
   // LỊCH SỬ BOOKING CỦA USER HIỆN TẠI (Customer JWT)
   // ================================
   @Get('me')

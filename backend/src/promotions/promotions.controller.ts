@@ -19,7 +19,6 @@ import { InStayPromotionBalanceCompensationService } from './in-stay-benefit-com
 import { PostPaymentRewardSettlementService } from './post-payment-reward-settlement.service';
 import { InStayServiceOrderInvoiceService } from './in-stay-service-order-invoice.service';
 import type {
-  CreateInStayServiceInvoiceInput,
   InStayServiceInvoicePreviewInput,
 } from './in-stay-service-order-invoice.service';
 import {
@@ -251,23 +250,6 @@ export class PromotionsController {
     );
   }
 
-  @Post('booking/:bookingId/in-stay-service-invoices')
-  @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
-  async createAndPayInStayServiceInvoice(
-    @Param('bookingId') bookingId: string,
-    @Body() body: CreateInStayServiceInvoiceInput,
-    @CurrentUser() user: { id: string; role: string },
-  ) {
-    if (!this.inStayServiceInvoiceService) {
-      throw new ForbiddenException('Dịch vụ mua thêm dịch vụ lưu trú chưa được khởi tạo.');
-    }
-    return await this.inStayServiceInvoiceService.createAndPayInStayServiceInvoice(
-      bookingId,
-      body,
-      user,
-    );
-  }
-
   @Get('hotels/:hotelId/active')
   @Roles('ADMIN', 'EMPLOYEE', 'CUSTOMER')
   async getPublicActive(@Param('hotelId') hotelId: string) {
@@ -397,6 +379,15 @@ export class PromotionsController {
     @CurrentUser() user: { id: string; role: string },
   ) {
     return await this.promotionsService.approveAndActivateCampaign(user, id);
+  }
+
+  @Post('campaigns/:id/resume')
+  @Roles('ADMIN', 'EMPLOYEE')
+  async resumeCampaign(
+    @Param('id') id: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    return await this.promotionsService.resumeCampaign(user, id);
   }
 
   @Post('campaigns/:id/pause')

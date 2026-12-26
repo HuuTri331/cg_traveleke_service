@@ -13,6 +13,15 @@ export class RoomServiceTierSchemaService implements OnModuleInit {
     }
 
     try {
+      const addedMaxGuests = await this.ensureColumn(
+        'rooms',
+        'max_guests',
+        `ALTER TABLE rooms ADD COLUMN max_guests TINYINT UNSIGNED NULL AFTER max_children`,
+      );
+      if (addedMaxGuests) {
+        // Giữ đúng sức chứa đang bán của các hạng phòng cũ, quản lý hạ xuống sau nếu cần
+        await this.dataSource.query(`UPDATE rooms SET max_guests = max_adults + max_children`);
+      }
       await this.ensureColumn(
         'room_services',
         'is_global_complimentary',
@@ -160,6 +169,8 @@ export class RoomServiceTierSchemaService implements OnModuleInit {
            arrived_waiting_at DATETIME NULL,
            checked_in_at DATETIME NULL,
            checked_in_by BIGINT UNSIGNED NULL,
+           checked_in_guest_count SMALLINT UNSIGNED NULL,
+           checked_in_children_count SMALLINT UNSIGNED NULL,
            checked_out_at DATETIME NULL,
            checked_out_by BIGINT UNSIGNED NULL,
            cleaning_task_id BIGINT UNSIGNED NULL,
@@ -173,6 +184,17 @@ export class RoomServiceTierSchemaService implements OnModuleInit {
            KEY ix_order_tickets_hotel_status (hotel_id, ticket_status),
            KEY ix_order_tickets_allocated_unit (allocated_unit_id, ticket_status)
          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      );
+
+      await this.ensureColumn(
+        'booking_order_tickets',
+        'checked_in_guest_count',
+        `ALTER TABLE booking_order_tickets ADD COLUMN checked_in_guest_count SMALLINT UNSIGNED NULL AFTER checked_in_by`,
+      );
+      await this.ensureColumn(
+        'booking_order_tickets',
+        'checked_in_children_count',
+        `ALTER TABLE booking_order_tickets ADD COLUMN checked_in_children_count SMALLINT UNSIGNED NULL AFTER checked_in_guest_count`,
       );
 
       // Các cột theo dõi khoảng đệm vệ sinh 50 phút sau trả phòng & cảnh báo quá 70 phút

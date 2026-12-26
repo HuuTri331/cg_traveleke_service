@@ -35,11 +35,14 @@ export class FolioAutoPostingService {
       txnRef: string;
       vnpTransactionNo?: string | null;
       paidAmountVnd: number;
+      /** Phần hóa đơn khách trả bằng số dư ví. */
+      walletAmountVnd?: number;
       actorId?: string | null;
     },
     em?: EntityManager,
   ): Promise<void> {
     if (!this.canRunOnManager(em)) return;
+    const walletPaid = Math.max(0, Math.round(Number(params.walletAmountVnd || 0)));
     const totalPaid = Math.max(0, Math.round(Number(params.paidAmountVnd || 0)));
     if (totalPaid <= 0) return;
 
@@ -69,8 +72,9 @@ export class FolioAutoPostingService {
         } catch {}
       }
 
-      const servicePortion = Math.min(totalPaid, preBookedServicesNetTotal);
-      const roomPortion = Math.max(0, totalPaid - servicePortion);
+      const invoiceTotal = totalPaid + walletPaid;
+      const servicePortion = Math.min(invoiceTotal, preBookedServicesNetTotal);
+      const roomPortion = Math.max(0, invoiceTotal - servicePortion);
 
       if (roomPortion > 0) {
         await this.folioService.postEntryOnce(
@@ -103,6 +107,24 @@ export class FolioAutoPostingService {
             description: `Dịch vụ trả phí mua kèm đơn #${params.bookingCode}`,
             actorId: params.actorId || null,
             idempotencyKey: `AUTO_FOLIO:PREBOOK_SVC:${params.bookingId}:${params.paymentId}`,
+          },
+          em,
+        );
+      }
+
+      if (walletPaid > 0) {
+        await this.folioService.postEntryOnce(
+          {
+            bookingId: String(params.bookingId),
+            hotelId: String(params.hotelId),
+            entryKind: FolioEntryKind.BENEFIT_CREDIT,
+            direction: 'CREDIT',
+            amountVnd: walletPaid,
+            sourceType: 'CUSTOMER_WALLET',
+            sourceId: String(params.paymentId),
+            description: `Khách trừ số dư ví vào đơn #${params.bookingCode}`,
+            actorId: params.actorId || null,
+            idempotencyKey: `AUTO_FOLIO:WALLET_CREDIT:${params.paymentId}`,
           },
           em,
         );
@@ -277,6 +299,56 @@ export class FolioAutoPostingService {
     }
   }
 
+  /** Phụ thu khách vượt hóa đơn: ghi phí và khoản khách đã trả qua VNPay cùng lúc nên sổ luôn cân. */
+  async recordExtraGuestSurchargePaidSafe(
+    params: {
+      bookingId: string;
+      hotelId: string;
+      invoiceId: string;
+      invoiceCode: string;
+      extraGuestCount: number;
+      amountVnd: number;
+      transactionRef: string;
+    },
+    em?: EntityManager,
+  ): Promise<void> {
+    if (!this.canRunOnManager(em) || params.amountVnd <= 0) return;
+    const common = {
+      bookingId: params.bookingId,
+      hotelId: params.hotelId,
+      amountVnd: params.amountVnd,
+      sourceType: 'EXTRA_GUEST_SURCHARGE',
+      sourceId: params.invoiceId,
+      actorId: null,
+    };
+    try {
+      await this.folioService.postEntryOnce(
+        {
+          ...common,
+          entryKind: FolioEntryKind.SERVICE_CHARGE,
+          direction: 'DEBIT',
+          description: `Phụ thu ${params.extraGuestCount} khách ở thêm #${params.invoiceCode}`,
+          idempotencyKey: `AUTO_FOLIO:EXTRA_GUEST_DEBIT:${params.invoiceCode}`,
+        },
+        em,
+      );
+      await this.folioService.postEntryOnce(
+        {
+          ...common,
+          entryKind: FolioEntryKind.GATEWAY_PAYMENT,
+          direction: 'PAYMENT',
+          description: `Thanh toán VNPay (${params.transactionRef}) cho phụ thu #${params.invoiceCode}`,
+          idempotencyKey: `AUTO_FOLIO:EXTRA_GUEST_PAY:${params.invoiceCode}`,
+        },
+        em,
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[FolioAutoPosting] Bỏ qua ghi Folio phụ thu #${params.invoiceCode}: ${err?.message || err}`,
+      );
+    }
+  }
+
   /**
    * 4. Tự động ghi nhận bút toán Đảo phí (`REVERSAL` - CREDIT) + Hoàn tiền VNPay (`REFUND`) khi hủy đơn đã thanh toán
    *    (Giữ nguyên `outstandingBalanceVnd = 0` cân bằng sổ cái!)
@@ -285,7 +357,10 @@ export class FolioAutoPostingService {
     params: {
       bookingId: string;
       hotelId: string;
-      sourceType: 'BOOKING_CANCELLATION' | 'IN_STAY_SERVICE_CANCELLATION';
+      sourceType:
+        | 'BOOKING_CANCELLATION'
+        | 'IN_STAY_SERVICE_CANCELLATION'
+        | 'EXTRA_GUEST_SURCHARGE_CANCELLATION';
       sourceId: string;
       refundGatewayVnd: number;
       reversedBenefitCreditVnd?: number;
@@ -297,16 +372,38 @@ export class FolioAutoPostingService {
     if (!this.canRunOnManager(em)) return;
     const refundVnd = Math.max(0, Math.round(Number(params.refundGatewayVnd || 0)));
     if (refundVnd <= 0) return;
+    const reversedCreditVnd = Math.max(
+      0,
+      Math.round(Number(params.reversedBenefitCreditVnd || 0)),
+    );
 
     try {
-      // Đảo khoản phí DEBIT tương ứng với số tiền mặt được hoàn trả để outstandingBalanceVnd luôn cân bằng về 0
+      if (reversedCreditVnd > 0) {
+        await this.folioService.postEntryOnce(
+          {
+            bookingId: String(params.bookingId),
+            hotelId: String(params.hotelId),
+            entryKind: FolioEntryKind.REVERSAL,
+            direction: 'DEBIT',
+            amountVnd: reversedCreditVnd,
+            sourceType: `${params.sourceType}_WALLET`,
+            sourceId: String(params.sourceId),
+            description: `Trả lại số dư ví cho khách: ${params.description}`.slice(0, 250),
+            actorId: params.actorId || null,
+            idempotencyKey: `AUTO_FOLIO:CANCEL_WALLET:${params.sourceType}:${params.sourceId}`,
+          },
+          em,
+        );
+      }
+
+      // Đảo khoản phí DEBIT tương ứng với số tiền trả lại khách để outstandingBalanceVnd luôn cân bằng về 0
       await this.folioService.postEntryOnce(
         {
           bookingId: String(params.bookingId),
           hotelId: String(params.hotelId),
           entryKind: FolioEntryKind.REVERSAL,
           direction: 'CREDIT',
-          amountVnd: refundVnd,
+          amountVnd: refundVnd + reversedCreditVnd,
           sourceType: `${params.sourceType}_REVERSAL`,
           sourceId: String(params.sourceId),
           description: `Đảo bút toán phí do hủy: ${params.description}`.slice(0, 250),

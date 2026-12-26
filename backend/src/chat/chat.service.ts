@@ -238,6 +238,7 @@ export class ChatService {
           'room.price_per_night AS pricePerNight',
           'room.max_adults AS maxAdults',
           'room.max_children AS maxChildren',
+          'COALESCE(room.max_guests, room.max_adults + room.max_children) AS maxGuests',
           'room.total_rooms AS totalRooms',
           'room.rating AS roomRating',
           'room.cover_image_url AS roomImage',

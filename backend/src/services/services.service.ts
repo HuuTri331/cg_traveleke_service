@@ -10,6 +10,7 @@ import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, In } from 'typeorm';
 import { User } from '../users/entities/user.entity';
+import { isActiveSupportStaff } from '../large-order-support/large-order-support.policy';
 import { assertBookingOperator } from '../bookings/services/booking-operation-policy';
 import { ServiceCategory } from './entities/service-category.entity';
 import { RoomService, ServiceType } from './entities/room-service.entity';
@@ -45,6 +46,10 @@ import {
   hasRemainingCampaignBudget,
 } from '../promotions/promotion-engine';
 import { computeServiceReceivableProjection } from '../promotions/service-receivable-projection';
+import {
+  findInvoicePaidSlipIds,
+  findOnlinePaidSlipIds,
+} from '../promotions/online-paid-service-slips';
 import {
   DEFAULT_MIN_INCLUDED_SERVICES,
   evaluateServicePolicyImpactOnRooms,
@@ -728,7 +733,8 @@ export class ServicesService {
             .catch(() => []);
           hasActiveGrantOrTask =
             (Array.isArray(grantRows) && grantRows.length > 0) ||
-            (Array.isArray(taskRows) && taskRows.length > 0);
+            (Array.isArray(taskRows) && taskRows.length > 0) ||
+            (await isActiveSupportStaff(this.dataSource, String(bookingId), String(user.id)));
         }
         if (!hasActiveGrantOrTask) {
           throw new ForbiddenException(
@@ -769,9 +775,14 @@ export class ServicesService {
     } catch {
       return requests;
     }
+    const onlinePaidSlipIds = await findOnlinePaidSlipIds(this.dataSource, [
+      ...new Set(requests.map((r) => r.bookingId)),
+    ]);
 
     return requests.map((r) => {
-      const proj = computeServiceReceivableProjection(r, ledgers);
+      const proj = computeServiceReceivableProjection(r, ledgers, {
+        paidOnline: onlinePaidSlipIds.has(String(r.id)),
+      });
       return Object.assign(r, {
         grossTotal: proj.grossTotal,
         directDiscountAmount: proj.directDiscountAmount,
@@ -834,6 +845,7 @@ export class ServicesService {
            OR b.handled_by = :staffUserId
            OR sr.assigned_to = :staffUserId
            OR EXISTS (SELECT 1 FROM booking_coverage_grants bcg WHERE bcg.booking_id = b.id AND bcg.delegate_staff_id = :staffUserId AND bcg.status = "ACTIVE" AND bcg.start_at <= NOW() AND bcg.end_at > NOW())
+           OR EXISTS (SELECT 1 FROM booking_support_staff bss WHERE bss.booking_id = b.id AND bss.staff_user_id = :staffUserId AND bss.status = "ACTIVE")
          )`,
         { staffUserId: actor.id },
       );
@@ -869,7 +881,7 @@ export class ServicesService {
 
     // Verify booking exists and authorization (Hotel-First + A->B Task Scope)
     const [booking] = await this.dataSource.query(
-      'SELECT id, user_id AS userId, hotel_id AS hotelId, handled_by AS handledBy, status, booking_source AS bookingSource FROM bookings WHERE id = ? LIMIT 1',
+      'SELECT id, user_id AS userId, hotel_id AS hotelId, handled_by AS handledBy, status FROM bookings WHERE id = ? LIMIT 1',
       [dto.bookingId],
     );
     if (!booking) {
@@ -893,8 +905,7 @@ export class ServicesService {
       throw new ConflictException(`BOOKING_ENTITLEMENT_NOT_COMMITTED: Không thể tạo yêu cầu dịch vụ cho đơn đặt phòng ở trạng thái ${booking.status}.`);
     }
 
-    const isWebsiteBooking = !booking.bookingSource || String(booking.bookingSource) === 'WEBSITE';
-    if (isWebsiteBooking && typeof this.dataSource.query === 'function') {
+    if (typeof this.dataSource.query === 'function') {
       const entitlementRows = await this.dataSource.query(
         `SELECT
            EXISTS(SELECT 1 FROM payment_transactions WHERE booking_id = ? AND status = 'PAID') AS hasPaidTx,
@@ -1136,43 +1147,16 @@ export class ServicesService {
       }
     }
 
-    // Lỗi 12, 13, 24: Fail-closed khi truy vấn khuyến mãi dịch vụ; khóa & tiêu ngân sách campaign trong cùng transaction
-    const payableGrossBeforePromo =
-      payableQuantity <= 0 ? 0 : effectiveUnitPrice * payableQuantity;
-    let totalPrice = payableGrossBeforePromo;
-    let promoNoteSuffix = '';
-    if (coveredBySnapshot > 0) {
-      promoNoteSuffix += ` [Sử dụng ${coveredBySnapshot} ${service.unit || 'suất'} quyền lợi đã có trên vé]`;
+    // Suất phải trả tiền chỉ mua qua hóa đơn VNPay; phiếu ở đây chỉ dùng cho suất tặng hoặc đã mua kèm
+    if (payableQuantity > 0 && effectiveUnitPrice > 0) {
+      throw new BadRequestException(
+        `SERVICE_PAYMENT_REQUIRED: "${service.name}" có ${payableQuantity} ${service.unit || 'suất'} phải trả tiền. Vui lòng chọn "Đặt mua dịch vụ phòng" để thanh toán online qua VNPay.`,
+      );
     }
-    let appliedServiceCampaignId: string | null = null;
-    let appliedServiceCampaignVersion: number | null = null;
-    let appliedServiceDiscount = 0;
-
-    if (payableQuantity > 0 && effectiveUnitPrice > 0 && typeof this.dataSource.getRepository === 'function') {
-      const promoRepo = this.dataSource.getRepository(PromotionCampaign);
-      if (promoRepo && typeof promoRepo.find === 'function') {
-        const activeCampaigns = await promoRepo.find({
-          where: { hotelId: String(booking.hotelId), status: PromotionCampaignStatus.ACTIVE },
-        });
-        const priced = computeServiceItemPricing({
-          hotelId: String(booking.hotelId),
-          roomId: bookingRoomId,
-          serviceId: String(dto.serviceId),
-          baseUnitPrice: effectiveUnitPrice,
-          quantity: payableQuantity,
-          usageAt: scheduledAt,
-          activeCampaigns,
-          orderCreatedAt: dto.scheduledAt ? undefined : new Date(),
-        });
-        totalPrice = priced.netTotal;
-        if (priced.discountAmount > 0 && priced.appliedCampaign) {
-          appliedServiceCampaignId = String(priced.appliedCampaign.id);
-          appliedServiceCampaignVersion = Number(priced.appliedCampaign.version || 1);
-          appliedServiceDiscount = priced.discountAmount;
-          promoNoteSuffix += ` [KM ${priced.appliedCampaign.code}: -${priced.discountAmount.toLocaleString('vi-VN')}đ]`;
-        }
-      }
-    }
+    const coverageNote =
+      coveredBySnapshot > 0
+        ? ` [Sử dụng ${coveredBySnapshot} ${service.unit || 'suất'} quyền lợi đã có trên vé]`
+        : '';
 
     const slaMinutes = service.slaMinutes ?? 30;
     const slaDueAt = new Date(scheduledAt.getTime() + slaMinutes * 60 * 1000);
@@ -1210,25 +1194,6 @@ export class ServicesService {
         }
       }
 
-      if (appliedServiceCampaignId && appliedServiceDiscount > 0 && typeof em.getRepository === 'function') {
-        const campRepoTx = em.getRepository(PromotionCampaign);
-        if (campRepoTx && typeof campRepoTx.findOne === 'function') {
-          const lockedCamp = await campRepoTx.findOne({
-            where: { id: appliedServiceCampaignId },
-            lock: { mode: 'pessimistic_write' },
-          });
-          if (!lockedCamp || lockedCamp.status !== PromotionCampaignStatus.ACTIVE) {
-            throw new ConflictException('Chương trình khuyến mãi dịch vụ vừa kết thúc hoặc tạm dừng, vui lòng tạo lại phiếu.');
-          }
-          if (!hasRemainingCampaignBudget(lockedCamp, appliedServiceDiscount)) {
-            throw new ConflictException('PROMO_BUDGET_EXHAUSTED: Ngân sách hoặc số lượt khuyến mãi dịch vụ vừa hết.');
-          }
-          lockedCamp.budgetConsumed = Number(lockedCamp.budgetConsumed || 0) + appliedServiceDiscount;
-          lockedCamp.redemptionsCount = Number(lockedCamp.redemptionsCount || 0) + 1;
-          await campRepoTx.save(lockedCamp);
-        }
-      }
-
       if (activeSnapshot && coveredBySnapshot > 0 && typeof em?.getRepository === 'function') {
         const snapRepoTx = em.getRepository(BookingServiceSnapshot);
         if (snapRepoTx && typeof snapRepoTx.findOne === 'function') {
@@ -1263,11 +1228,11 @@ export class ServicesService {
         : ServiceRequestStatus.PENDING;
       const created = await em.getRepository(ServiceRequest).save(em.getRepository(ServiceRequest).create({
         bookingId: dto.bookingId, serviceId: dto.serviceId, serviceName: service.name,
-        unitPrice: payableQuantity <= 0 ? 0 : effectiveUnitPrice, quantity, totalPrice,
-        appliedCampaignId: appliedServiceCampaignId,
-        campaignVersion: appliedServiceCampaignVersion,
-        originalPriceSnapshot: payableGrossBeforePromo,
-        note: dto.note ? `${dto.note}${promoNoteSuffix}` : promoNoteSuffix ? promoNoteSuffix.trim() : null,
+        unitPrice: 0, quantity, totalPrice: 0,
+        appliedCampaignId: null,
+        campaignVersion: null,
+        originalPriceSnapshot: 0,
+        note: `${dto.note || ''}${coverageNote}`.trim() || null,
         scheduledAt,
         slaDueAt, isSlaBreahed: false, status: initialStatus,
       }));
@@ -1362,7 +1327,13 @@ export class ServicesService {
         const slaMinutes = req.service?.slaMinutes ?? 30;
         req.slaDueAt = new Date(nextScheduled.getTime() + slaMinutes * 60 * 1000);
 
-        if (!req.service?.isComplimentary && typeof (em?.getRepository || this.dataSource?.getRepository) === 'function') {
+        // Phiếu đã trả online giữ nguyên giá đã trả, đổi giờ phục vụ không tính lại tiền
+        const paidSlipIds = await findOnlinePaidSlipIds(em || this.dataSource, [req.bookingId]);
+        if (
+          !paidSlipIds.has(String(req.id)) &&
+          !req.service?.isComplimentary &&
+          typeof (em?.getRepository || this.dataSource?.getRepository) === 'function'
+        ) {
           const queryFn = typeof em?.query === 'function' ? em.query.bind(em) : this.dataSource.query.bind(this.dataSource);
           const [booking] = await queryFn(
             'SELECT hotel_id AS hotelId FROM bookings WHERE id = ? LIMIT 1',
@@ -1648,6 +1619,7 @@ export class ServicesService {
       req.isSlaBreahed = true;
     }
 
+    const servedByStaffId = actor?.id && actor.role !== 'CUSTOMER' ? String(actor.id) : null;
     req.status = targetStatus;
     const originalNote = String(req.note || '');
     const preservedAuditTags = (originalNote.match(/\[(KM|RESCHEDULED|PROMO_SNAPSHOT)[^\]]*\]/g) || []).join(' ');
@@ -1666,6 +1638,7 @@ export class ServicesService {
         break;
       case ServiceRequestStatus.COMPLETED:
         req.completedAt = now;
+        if (!req.assignedTo && servedByStaffId) req.assignedTo = Number(servedByStaffId);
         if (req.slaDueAt && now > req.slaDueAt) {
           req.isSlaBreahed = true;
         }
@@ -1701,6 +1674,15 @@ export class ServicesService {
         [ServiceRequestStatus.FAILED]: 'FAILED',
       };
       const mappedTaskStatus = taskStatusMap[targetStatus];
+      if (targetStatus === ServiceRequestStatus.COMPLETED && servedByStaffId) {
+        // Người bấm hoàn tất là người đã phục vụ khách: ghi lại để chấm công đúng người khi có làm thay.
+        await queryFn(
+          `UPDATE guest_work_tasks
+           SET active_executor_id = ?, completed_at = COALESCE(completed_at, ?)
+           WHERE source_table = 'service_requests' AND source_id = ?`,
+          [servedByStaffId, now, String(req.id)],
+        );
+      }
       if (mappedTaskStatus) {
         await queryFn(
           `UPDATE guest_work_tasks
@@ -1751,6 +1733,16 @@ export class ServicesService {
 
       // Lỗi 05: Bắt buộc kiểm tra quyền của actor trên booking.hotelId
       await this.assertServiceRequestOperator(em, req, actor);
+
+      if (
+        (targetStatus === ServiceRequestStatus.CANCELLED ||
+          targetStatus === ServiceRequestStatus.FAILED) &&
+        (await findInvoicePaidSlipIds(em || this.dataSource, [req.bookingId])).has(String(req.id))
+      ) {
+        throw new ConflictException(
+          'Phiếu này khách đã thanh toán VNPay. Vui lòng hủy ở hóa đơn dịch vụ để hệ thống hoàn tiền cho khách.',
+        );
+      }
 
       const previousStatus = req.status;
       const originalNote = String(req.note || '');

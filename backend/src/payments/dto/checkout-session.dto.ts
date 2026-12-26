@@ -1,6 +1,7 @@
 import { Type } from 'class-transformer';
 import {
   IsArray,
+  IsBoolean,
   IsDateString,
   IsEmail,
   IsInt,
@@ -171,4 +172,9 @@ export class CheckoutSessionDto {
   @IsOptional()
   @IsString()
   priceHash?: string;
+
+  /** Khách chọn trừ số dư ví vào hóa đơn này. */
+  @IsOptional()
+  @IsBoolean()
+  useWalletBalance?: boolean;
 }

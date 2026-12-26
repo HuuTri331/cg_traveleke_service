@@ -164,7 +164,7 @@ export class AnalyticsController {
    * GET /api/analytics/hotel-statistics
    * Báo cáo thống kê dữ liệu tháng của khách sạn dành riêng cho Quản lý khách sạn & Admin:
    * 1. Tổng khách hàng duy nhất đã đặt thuê phòng, hóa đơn hoàn thành (COMPLETED) và qua giờ check-out.
-   * 2. Tổng tiền ưu đãi giảm giá hỗ trợ khách hàng trong tháng (cắt biên tháng chính xác, bóc tách tiền phòng & từng dịch vụ trả phí).
+   * 2. Tổng giá trị chương trình giảm giá trong tháng: giảm trực tiếp + bù sau thanh toán, tách tiền phòng và dịch vụ.
    */
   @Get('hotel-statistics')
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -188,7 +188,7 @@ export class AnalyticsController {
 
   /**
    * GET /api/analytics/hotel-statistics/room-type-rentals
-   * Biểu đồ 3 (Độc lập): Thống kê số lượng đặt thuê cho mỗi loại phòng (Standard, Deluxe, Suite...)
+   * Biểu đồ 3 (Độc lập): Số phòng khách đã check-in và số đêm theo từng loại phòng (Standard, Deluxe, Suite...)
    * của Tháng hiện tại và Tháng trước — chỉ dành cho ADMIN & Chủ/Quản lý khách sạn (Lễ tân bị chặn 403).
    */
   @Get('hotel-statistics/room-type-rentals')
@@ -214,7 +214,7 @@ export class AnalyticsController {
 
   /**
    * GET /api/analytics/hotel-statistics/paid-service-usage
-   * Biểu đồ 4 (Độc lập): Thống kê số lượng suất dịch vụ trả phí được đặt mua (mua kèm lúc đặt phòng + mua thêm trong kỳ lưu trú)
+   * Biểu đồ 4 (Độc lập): Lượt dùng, tiền được giảm và tiền khách trả của từng dịch vụ trả phí (mua kèm + tặng theo hạng phòng + mua lúc ở)
    * của Tháng hiện tại và Tháng trước — chỉ dành cho ADMIN & Chủ/Quản lý khách sạn (Lễ tân bị chặn 403).
    */
   @Get('hotel-statistics/paid-service-usage')
@@ -272,8 +272,7 @@ export class AnalyticsController {
 
   /**
    * GET /api/analytics/hotel-statistics/paid-and-cancelled-orders
-   * Biểu đồ 6 (Độc lập): Thống kê tổng số đơn hàng đã thanh toán / hoàn thành và đơn hàng bị hủy bỏ
-   * trong Tháng hiện tại so với Tháng trước (khử trùng theo hóa đơn, tự động -1 Đã thanh toán & +1 Bị hủy khi hủy đơn đã trả tiền).
+   * Biểu đồ 6: số đơn đã thanh toán (theo ngày thanh toán), đã huỷ (theo ngày huỷ) và thất bại, kèm 6 tháng gần nhất.
    */
   @Get('hotel-statistics/paid-and-cancelled-orders')
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -301,7 +300,7 @@ export class AnalyticsController {
 
   /**
    * GET /api/analytics/staff-performance/me
-   * Thống kê hiệu suất & năng lượng làm việc CÁ NHÂN (Tháng hiện tại & Tháng trước) ngay trong trang Profile.
+   * Thống kê điểm & ca làm việc CÁ NHÂN theo 4 tiêu chí (Tháng hiện tại & Tháng trước) ngay trong trang Profile.
    * Khóa chặt theo JWT user hiện tại: Nhân viên chỉ xem được của chính mình, nghiêm cấm xem của nhân viên khác.
    */
   @Get('staff-performance/me')
@@ -328,7 +327,7 @@ export class AnalyticsController {
 
   /**
    * GET /api/analytics/staff-performance/hotel-team
-   * Thống kê hiệu suất toàn bộ nhân viên khách sạn + Top 7 Tư vấn đặt phòng + Top 7 Phục vụ lưu trú
+   * Thống kê điểm toàn bộ nhân viên khách sạn theo 4 tiêu chí + Top 7 của mỗi tiêu chí
    * CHỈ dành cho Quản lý khách sạn & Admin (Nhân viên lễ tân bị chặn 403 Forbidden).
    */
   @Get('staff-performance/hotel-team')

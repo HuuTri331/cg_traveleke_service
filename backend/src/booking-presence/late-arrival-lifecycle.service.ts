@@ -21,6 +21,13 @@ import {
   assertBookingOperator,
   assertCommittedEntitlement,
 } from '../bookings/services/booking-operation-policy';
+import {
+  findOrderTickets,
+  describeArrivedGuests,
+  noteWithGuests,
+  recordArrivedGuests,
+  summarizeOrderGuests,
+} from '../bookings/services/stay-guest-count';
 import { GuestWorkTask, WorkTaskStatus, WorkTaskType } from '../guest-work/entities/guest-work-task.entity';
 import { HousekeepingTask, HousekeepingTaskStatus } from '../housekeeping/entities/housekeeping-task.entity';
 import { evaluatePhysicalUnitCheckInReadiness } from '../housekeeping/post-checkout-cleaning.service';
@@ -530,6 +537,16 @@ export class LateArrivalLifecycleService {
           }
         }
 
+        // Ghi số khách thực tế đến ở từng phòng (có thể ít hơn số khách trên hóa đơn)
+        const tickets = await findOrderTickets(manager, booking.id);
+        const arrivingTickets = tickets.filter(
+          (tk) =>
+            tk.ticketStatus !== OrderTicketStatus.CANCELLED &&
+            tk.ticketStatus !== OrderTicketStatus.CHECKED_OUT &&
+            tk.ticketStatus !== OrderTicketStatus.CHECKED_IN,
+        );
+        await recordArrivedGuests(manager, booking, tickets, arrivingTickets, dto);
+
         const fromStatus = booking.status;
         const isFromNoShow = fromStatus === BookingStatus.NO_SHOW;
         const lateMinutes = windowEval.lateMinutes;
@@ -545,26 +562,18 @@ export class LateArrivalLifecycleService {
         const savedBooking = await bookingRepo.save(booking);
 
         // Đồng bộ các mã vé VE001..VE00N thuộc hóa đơn sang CHECKED_IN
-        if (typeof manager.getRepository === 'function') {
-          try {
-            const ticketRepo = manager.getRepository(BookingOrderTicket);
-            if (ticketRepo && typeof ticketRepo.find === 'function' && typeof ticketRepo.save === 'function') {
-              const tickets = await ticketRepo.find({ where: { bookingId: String(booking.id) } });
-              for (const tk of tickets) {
-                if (
-                  tk.ticketStatus !== OrderTicketStatus.CANCELLED &&
-                  tk.ticketStatus !== OrderTicketStatus.CHECKED_OUT
-                ) {
-                  tk.ticketStatus = OrderTicketStatus.CHECKED_IN;
-                  tk.checkedInAt = now;
-                  tk.checkedInBy = actor.id;
-                  tk.version = Number(tk.version || 1) + 1;
-                  await ticketRepo.save(tk);
-                }
-              }
-            }
-          } catch {}
+        for (const tk of arrivingTickets) {
+          tk.ticketStatus = OrderTicketStatus.CHECKED_IN;
+          tk.checkedInAt = now;
+          tk.checkedInBy = actor.id;
+          tk.version = Number(tk.version || 1) + 1;
+          await manager.getRepository(BookingOrderTicket).save(tk);
         }
+        const guests = summarizeOrderGuests(tickets, booking.totalGuests);
+        const arrivedNote =
+          arrivingTickets.length > 0
+            ? describeArrivedGuests(guests)
+            : '';
 
         const syncedRoomIds = await this.recalculateAvailableRoomsSafe(manager, booking.id);
 
@@ -607,9 +616,11 @@ export class LateArrivalLifecycleService {
             actorType: 'USER',
             oldStatus: fromStatus,
             newStatus: BookingStatus.CHECKED_IN,
-            note:
+            note: noteWithGuests(
               dto.note?.trim() ||
-              `Lễ tân xác nhận khách làm thủ tục Check-in trễ / Nhận phòng trễ (${delayHuman})`,
+                `Lễ tân xác nhận khách làm thủ tục Check-in trễ / Nhận phòng trễ (${delayHuman})`,
+              arrivedNote,
+            ),
           }),
         );
 

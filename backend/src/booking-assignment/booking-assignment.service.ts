@@ -29,6 +29,7 @@ import {
   BookingCoverageEvent,
   CoverageEventType,
 } from '../booking-coverage/entities/booking-coverage-event.entity';
+import { findActiveSupportStaffId } from '../large-order-support/large-order-support.policy';
 import { loadAssignmentCandidates } from './candidate-loader';
 import { StaffAvailabilityService } from '../staff-availability/staff-availability.service';
 import {
@@ -101,26 +102,23 @@ export class BookingAssignmentService {
         };
       }
 
-      // Với đơn website, kiểm tra đã có giao dịch PAID và hold COMMITTED
-      const isWebsite = !booking.bookingSource || booking.bookingSource === 'WEBSITE';
-      if (isWebsite) {
-        const hasPaidTx = await manager.query(
-          `SELECT id FROM payment_transactions WHERE booking_id = ? AND status = 'PAID' LIMIT 1`,
-          [bookingId],
-        );
-        const hasCommittedHold = await manager.query(
-          `SELECT id FROM booking_holds WHERE booking_id = ? AND status = 'COMMITTED' LIMIT 1`,
-          [bookingId],
-        );
+      // Mọi đơn đều đặt online: phải có giao dịch PAID và hold COMMITTED
+      const hasPaidTx = await manager.query(
+        `SELECT id FROM payment_transactions WHERE booking_id = ? AND status = 'PAID' LIMIT 1`,
+        [bookingId],
+      );
+      const hasCommittedHold = await manager.query(
+        `SELECT id FROM booking_holds WHERE booking_id = ? AND status = 'COMMITTED' LIMIT 1`,
+        [bookingId],
+      );
 
-        if (!hasPaidTx || hasPaidTx.length === 0 || !hasCommittedHold || hasCommittedHold.length === 0) {
-          return {
-            success: false,
-            outcome: 'NOT_ELIGIBLE_UNPAID',
-            staffUserId: null,
-            reason: 'Booking chưa đủ xác nhận thanh toán (PAID) và giữ phòng (COMMITTED).',
-          };
-        }
+      if (!hasPaidTx || hasPaidTx.length === 0 || !hasCommittedHold || hasCommittedHold.length === 0) {
+        return {
+          success: false,
+          outcome: 'NOT_ELIGIBLE_UNPAID',
+          staffUserId: null,
+          reason: 'Booking chưa đủ xác nhận thanh toán (PAID) và giữ phòng (COMMITTED).',
+        };
       }
 
       const hotelId = String(booking.hotelId);
@@ -885,6 +883,15 @@ export class BookingAssignmentService {
           chosenStaffId = String(stillEligiblePrev.staffUserId);
           isContinuingDelegate = true;
         }
+      }
+
+      // Đơn nhiều vé đã có sẵn người hỗ trợ nắm việc thì người đó làm thay luôn khi người chính nghỉ.
+      if (!chosenStaffId) {
+        const supportStaffId = await findActiveSupportStaffId(manager, bookingId);
+        const support = availableNonPrincipal.find(
+          (c) => String(c.staffUserId) === supportStaffId && !c.isAbsent,
+        );
+        if (support) chosenStaffId = String(support.staffUserId);
       }
 
       if (!chosenStaffId) {

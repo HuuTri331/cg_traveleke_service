@@ -17,6 +17,7 @@ import {
   IsArray,
   IsBoolean,
   IsNotEmpty,
+  IsInt,
   IsNumber,
   IsOptional,
   IsString,
@@ -30,6 +31,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { User } from '../users/entities/user.entity';
 import { BookingPresenceService } from './booking-presence.service';
+import { ArrivedGuestsDto } from '../bookings/dto/arrived-guests.dto';
 import { CheckInRoomIncidentService } from './checkin-room-incident.service';
 import { EarlyCheckInFeePolicyService } from './early-checkin-fee-policy.service';
 import { EarlyCheckInLifecycleService } from './early-checkin-lifecycle.service';
@@ -61,7 +63,7 @@ export class EarlyCheckInTicketUnitDto {
   unitId!: string;
 }
 
-export class ExecuteEarlyCheckInDto {
+export class ExecuteEarlyCheckInDto extends ArrivedGuestsDto {
   @IsOptional()
   @IsString()
   unitId?: string;
@@ -180,8 +182,10 @@ export class CompensateSwapSameTierCheckInDto {
   substituteUnitId!: string;
 
   @IsOptional()
-  @IsBoolean()
-  allowEquivalentTierIfSameFull?: boolean;
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  arrivedGuestCount?: number;
 
   @IsOptional()
   @IsString()
@@ -420,7 +424,7 @@ export class BookingPresenceController {
   }
 
   /**
-   * BƯỚC 3: Bù trừ đổi sang phòng khác cùng hạng / hạng tương tự (0đ phụ thu) và hoàn tất Check-in nhận phòng cho khách
+   * BƯỚC 3: Đổi sang phòng khác đúng cùng hạng (0đ phụ thu) và hoàn tất Check-in nhận phòng cho khách
    * POST /booking-presence/room-incidents/:incidentId/compensate-swap-checkin
    */
   @Post('room-incidents/:incidentId/compensate-swap-checkin')

@@ -207,6 +207,8 @@ export class MailService {
       bookingCode: string;
       contactName: string;
       amount: number | string;
+      /** Phần hóa đơn khách trả bằng số dư ví. */
+      walletAmount?: number;
       vnpTransactionNo: string;
       checkInAt: Date | string;
       checkOutAt: Date | string;
@@ -245,6 +247,12 @@ export class MailService {
     );
     const paidAmountNum = Math.round(Number(data.amount || 0));
     const formattedAmount = escapeHtml(paidAmountNum.toLocaleString('vi-VN'));
+    const walletAmountNum = Math.max(0, Math.round(Number(data.walletAmount || 0)));
+    const walletRowsHtml =
+      walletAmountNum > 0
+        ? `<div class="row"><span class="label">Tổng hóa đơn:</span><span class="val">${escapeHtml((paidAmountNum + walletAmountNum).toLocaleString('vi-VN'))} ₫</span></div>
+            <div class="row"><span class="label">Đã trừ số dư ví:</span><span class="val">-${escapeHtml(walletAmountNum.toLocaleString('vi-VN'))} ₫</span></div>`
+        : '';
     const safeContact = escapeHtml(data.contactName || 'Quý khách');
     const safeBookingCode = escapeHtml(data.bookingCode);
     const safeTxnNo = escapeHtml(data.vnpTransactionNo || 'Đã đối soát');
@@ -310,7 +318,7 @@ export class MailService {
 
     const originalGrossNum = Math.round(Number(data.originalGrossTotal || 0));
     const showGrossBeforeDiscount =
-      hasAppliedPromotion && originalGrossNum > paidAmountNum;
+      hasAppliedPromotion && originalGrossNum > paidAmountNum + walletAmountNum;
 
     const htmlContent = `
     <!DOCTYPE html>
@@ -350,8 +358,9 @@ export class MailService {
                 ? `<div class="row"><span class="label">Tổng giá gốc trước giảm:</span><span class="val">${escapeHtml(originalGrossNum.toLocaleString('vi-VN'))} ₫</span></div>`
                 : ''
             }
+            ${walletRowsHtml}
             <div class="row" style="border-bottom:none; padding-top:10px;">
-              <span class="label" style="font-weight:700; color:#0f172a;">Tổng số tiền đã thanh toán:</span>
+              <span class="label" style="font-weight:700; color:#0f172a;">${walletAmountNum > 0 ? 'Số tiền đã trả qua VNPay:' : 'Tổng số tiền đã thanh toán:'}</span>
               <span class="val" style="color:#0284c7; font-size:16px; font-weight:800;">${formattedAmount} ₫</span>
             </div>
           </div>
@@ -542,6 +551,10 @@ export class MailService {
       providerRef?: string;
       cancelReason?: string;
       refundedAt?: Date | string;
+      /** FULL: hủy cả đơn · PARTIAL: hủy một số vé · PAYMENT_ONLY: hoàn khoản thu thừa, không hủy đơn */
+      refundKind?: 'FULL' | 'PARTIAL' | 'PAYMENT_ONLY';
+      cancelledTickets?: string[];
+      keptTickets?: string[];
     },
   ): Promise<boolean> {
     if (!to) return false;
@@ -560,26 +573,49 @@ export class MailService {
     const safeRef = data.providerRef || data.vnpTransactionNo
       ? escapeHtml(data.providerRef || data.vnpTransactionNo)
       : '';
+    const kind = data.refundKind || 'FULL';
+    const safeCancelled = escapeHtml((data.cancelledTickets || []).join(', '));
+    const safeKept = escapeHtml((data.keptTickets || []).join(', '));
+    const title =
+      kind === 'PARTIAL'
+        ? 'Hủy Vé Đã Chọn &amp; Hoàn Tiền Thành Công'
+        : kind === 'PAYMENT_ONLY'
+          ? 'Hoàn Tiền Thành Công'
+          : 'Hủy Đơn Đặt Phòng &amp; Hoàn Tiền Thành Công';
+    const intro =
+      kind === 'PARTIAL'
+        ? `Các vé quý khách chọn hủy trong đơn đặt phòng <strong>#${safeBookingCode}</strong> đã được hoàn tiền. Các vé còn lại vẫn giữ nguyên hiệu lực nhận phòng.`
+        : kind === 'PAYMENT_ONLY'
+          ? `Khoản thanh toán của đơn đặt phòng <strong>#${safeBookingCode}</strong> đã được hoàn trả qua cổng VNPay.`
+          : `Đơn đặt phòng <strong>#${safeBookingCode}</strong> của quý khách đã được hủy và tiền đã được hoàn trả qua cổng VNPay.`;
+    const subject =
+      kind === 'PARTIAL'
+        ? `💳 [Traveleke] Đã hoàn tiền các vé đã hủy của đơn #${data.bookingCode}`
+        : kind === 'PAYMENT_ONLY'
+          ? `💳 [Traveleke] Đã hoàn tiền cho đơn #${data.bookingCode}`
+          : `💳 [Traveleke] Hủy đơn & Hoàn tiền thành công cho đơn đặt phòng #${data.bookingCode}`;
 
     const htmlContent = `
     <div style="max-width:600px; margin:24px auto; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:#ffffff; border-radius:14px; border:1px solid #e2e8f0; overflow:hidden;">
       <div style="background:linear-gradient(135deg,#1E4752 0%,#0284c7 100%); padding:24px; text-align:center; color:#ffffff;">
-        <h2 style="margin:0; font-size:20px;">💳 Hủy Đơn Đặt Phòng &amp; Hoàn Tiền Thành Công</h2>
+        <h2 style="margin:0; font-size:20px;">💳 ${title}</h2>
       </div>
       <div style="padding:24px; color:#334155; line-height:1.6; font-size:14px;">
         <p>Xin chào <strong>${safeContact}</strong>,</p>
-        <p>Đơn đặt phòng <strong>#${safeBookingCode}</strong> của quý khách đã được xác nhận hủy thành công và lệnh hoàn tiền qua cổng thanh toán VNPay đã hoàn tất.</p>
+        <p>${intro}</p>
         <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:14px 16px; margin:16px 0;">
           <div><strong>Mã đơn đặt phòng:</strong> #${safeBookingCode}</div>
           ${safeHotel ? `<div><strong>Khách sạn:</strong> ${safeHotel}</div>` : ''}
-          ${safeRoom ? `<div><strong>Hạng phòng:</strong> ${safeRoom}</div>` : ''}
-          ${safeReason ? `<div><strong>Lý do hủy đơn:</strong> ${safeReason}</div>` : ''}
+          ${safeCancelled ? `<div><strong>Vé đã hủy:</strong> ${safeCancelled}</div>` : ''}
+          ${safeKept ? `<div><strong>Vé còn hiệu lực:</strong> ${safeKept}</div>` : ''}
+          ${safeRoom && kind !== 'PARTIAL' ? `<div><strong>Hạng phòng:</strong> ${safeRoom}</div>` : ''}
+          ${safeReason ? `<div><strong>Lý do:</strong> ${safeReason}</div>` : ''}
           ${safeRef ? `<div><strong>Mã đối soát hoàn tiền VNPay:</strong> #${safeRef}</div>` : ''}
           <div style="margin-top:8px; padding-top:8px; border-top:1px dashed #cbd5e1; color:#0284c7; font-size:15px;">
             <strong>Số tiền đã hoàn trả: ${safeAmount} ₫</strong>
           </div>
         </div>
-        <p style="font-size:13px; color:#64748b;">Số tiền hoàn sẽ được ngân hàng phát hành thẻ/tài khoản ghi có về phương thức thanh toán ban đầu của quý khách.</p>
+        <p style="font-size:13px; color:#64748b;">Tiền được trả về đúng tài khoản / ví quý khách đã dùng để thanh toán.</p>
         <p>Traveleke cảm ơn quý khách và rất mong được phục vụ quý khách trong dịp gần nhất!</p>
       </div>
     </div>
@@ -589,7 +625,7 @@ export class MailService {
       await this.transporter.sendMail({
         from,
         to,
-        subject: `💳 [Traveleke] Hủy đơn & Hoàn tiền thành công cho đơn đặt phòng #${data.bookingCode}`,
+        subject,
         html: htmlContent,
       });
       return true;
@@ -640,6 +676,67 @@ export class MailService {
       });
       return true;
     } catch {
+      return false;
+    }
+  }
+
+  /** Phiếu phụ thu khách ở thêm: lúc lễ tân vừa lập, và lúc khách đã trả xong. */
+  async sendExtraGuestInvoiceEmail(
+    to: string,
+    data: {
+      isPaid: boolean;
+      customerName: string;
+      hotelName: string;
+      bookingCode: string;
+      invoiceCode: string;
+      bookedGuestCount: number;
+      arrivedGuestCount: number;
+      extraGuestCount: number;
+      baseRoomName: string;
+      pricePerNight: number;
+      nights: number;
+      feePerGuest: number;
+      totalAmount: number;
+    },
+  ): Promise<boolean> {
+    if (!to) return false;
+    const from = this.configService.get<string>(
+      'MAIL_FROM',
+      '"Traveleke" <dangquangminhdn76@gmail.com>',
+    );
+    const vnd = (value: number) => `${Number(value || 0).toLocaleString('vi-VN')} đ`;
+    const payUrl = `${this.configService.get<string>('FRONTEND_URL', 'http://localhost:3000')}/booking-history`;
+    const title = data.isPaid ? 'Đã nhận tiền phụ thu khách ở thêm' : 'Phiếu phụ thu khách ở thêm';
+    const htmlContent = `
+    <div style="max-width:600px; margin:20px auto; font-family:sans-serif; background:#fff; border-radius:12px; border:1px solid #e2e8f0; padding:24px; color:#1E4752;">
+      <h2 style="margin-top:0;">${title}</h2>
+      <p>Xin chào <strong>${escapeHtml(data.customerName || 'Quý khách')}</strong>,</p>
+      <p>Đơn <strong>#${escapeHtml(data.bookingCode)}</strong> tại <strong>${escapeHtml(data.hotelName)}</strong> đặt ban đầu ${Number(data.bookedGuestCount)} người, lưu trú thực tế ${Number(data.arrivedGuestCount)} người.</p>
+      <ul>
+        <li>Mã phiếu: <strong>#${escapeHtml(data.invoiceCode)}</strong></li>
+        <li>Phí 1 khách: ${vnd(data.pricePerNight)} (${escapeHtml(data.baseRoomName)}, 1 đêm) × ${Number(data.nights)} đêm ÷ 3 = ${vnd(data.feePerGuest)}</li>
+        <li>Số khách phát sinh: ${Number(data.extraGuestCount)}</li>
+        <li>Tổng tiền: <strong>${vnd(data.totalAmount)}</strong></li>
+      </ul>
+      ${
+        data.isPaid
+          ? '<p>Phiếu đã được đính kèm hóa đơn gốc của quý khách. Cảm ơn quý khách!</p>'
+          : `<p>Vui lòng thanh toán để khách ở thêm được vào phòng: <a href="${escapeHtml(payUrl)}">mở Lịch sử đặt phòng</a>.</p>`
+      }
+    </div>`;
+    try {
+      await this.transporter.sendMail({
+        from,
+        to,
+        subject: `[Traveleke] ${title} - đơn #${data.bookingCode}`,
+        html: htmlContent,
+      });
+      return true;
+    } catch (error: any) {
+      if (isPermanentSmtpRejection(error)) {
+        throw new InvalidMailboxDeliveryError(error?.message || 'Địa chỉ email không nhận thư.', true);
+      }
+      this.logger.warn(`Chưa gửi được email phiếu phụ thu: ${error?.message}`);
       return false;
     }
   }

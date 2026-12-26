@@ -424,7 +424,6 @@ export class BookingAbuseGuardService implements OnModuleInit {
           `SELECT b.id
            FROM bookings b
            WHERE b.user_id = ?
-             AND (b.booking_source = 'WEBSITE' OR b.booking_source IS NULL)
              AND b.status = 'CANCELLED'
              AND COALESCE(b.cancelled_at, b.updated_at, b.created_at) > ?
              AND NOT EXISTS (
@@ -460,7 +459,6 @@ export class BookingAbuseGuardService implements OnModuleInit {
         });
         return (list || [])
           .filter((b) => {
-            if (b.bookingSource && b.bookingSource !== 'WEBSITE') return false;
             const ts = b.cancelledAt || b.updatedAt || b.createdAt;
             return !ts || new Date(ts).getTime() > since.getTime();
           })

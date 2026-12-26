@@ -100,6 +100,15 @@ export class Room {
   })
   maxChildren!: number;
 
+  /** Tổng số người tối đa ở một phòng, tính cả trẻ em. Trống = người lớn + trẻ em. */
+  @Column({
+    name: 'max_guests',
+    type: 'tinyint',
+    unsigned: true,
+    nullable: true,
+  })
+  maxGuests!: number | null;
+
   @Column({
     name: 'total_rooms',
     type: 'smallint',

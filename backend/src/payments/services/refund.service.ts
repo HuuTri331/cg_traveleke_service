@@ -70,54 +70,6 @@ export class RefundService {
     }
   }
 
-  /**
-   * Chốt kết quả hoàn tiền thành công từ đối soát QueryDr khi phát hiện VNPay đã xử lý hoàn tiền
-   * trong lúc mạng chập chờn trước đó (tuyệt đối không gọi vnpayService.refund lần 2).
-   */
-  async markSettledFromQueryDr(params: {
-    paymentId?: string;
-    txnRef: string;
-    requestKey: string;
-    amount: number;
-    providerRef?: string;
-    reason?: string;
-  }) {
-    const mode = this.getProviderMode();
-    const paymentRepo = this.dataSource.getRepository(PaymentTransaction);
-    const payment = params.paymentId
-      ? await paymentRepo.findOne({ where: { id: params.paymentId } })
-      : await paymentRepo.findOne({ where: { txnRef: params.txnRef } });
-
-    if (payment) {
-      const paidTotal = Number(payment.amount || 0);
-      const curRefunded = Number(payment.refundAmount || 0);
-      const nextRefunded = Math.min(
-        paidTotal,
-        Math.max(curRefunded, Number(params.amount || paidTotal)),
-      );
-      if (
-        (paidTotal > 0 && nextRefunded >= paidTotal) ||
-        (payment.status === PaymentTransactionStatus.REFUND_PENDING &&
-          nextRefunded > 0)
-      ) {
-        payment.status = PaymentTransactionStatus.REFUNDED;
-      }
-      payment.refundAmount = nextRefunded.toFixed(2);
-      payment.refundedAt = payment.refundedAt || new Date();
-      payment.refundNote =
-        params.reason || 'Đối soát QueryDr xác nhận VNPay đã hoàn tiền thành công';
-      await paymentRepo.save(payment);
-    }
-
-    return await this.rememberOutcome(params.requestKey, mode, {
-      success: true,
-      outcomeStatus: 'SANDBOX_SETTLED',
-      providerRef: params.providerRef || `QDR-VERIFIED-${params.txnRef}`,
-      isSimulated: false,
-      data: { reconciledViaQueryDr: true },
-    });
-  }
-
   private async loadPersistedOutcome(mode: string, requestKey: string) {
     const cached =
       this.verifiedOutcomes.get(`${mode}:${requestKey}`) ||
@@ -230,6 +182,20 @@ export class RefundService {
     return outcome;
   }
 
+  private async loadInFlightCancellationRefund(paymentId: string): Promise<number> {
+    if (typeof this.dataSource?.query !== 'function') return 0;
+    const rows: unknown = await this.dataSource.query(
+      `SELECT COALESCE(SUM(amount), 0) AS reserved
+       FROM booking_refund_orders
+       WHERE payment_id = ? AND status <> 'SETTLED'`,
+      [paymentId],
+    );
+    const reserved = Array.isArray(rows)
+      ? Number((rows[0] as { reserved?: unknown } | undefined)?.reserved ?? 0)
+      : 0;
+    return Number.isFinite(reserved) ? Math.max(0, Math.round(reserved)) : 0;
+  }
+
   /**
    * Xử lý gọi Refund Adapter theo cấu hình deployment (MOCK | VNPAY_SANDBOX | MANUAL_TEST)
    */
@@ -290,9 +256,19 @@ export class RefundService {
 
     const paidTotal = payment ? Number(payment.amount || 0) : Number(params.amount || 0);
     const prevRefunded = payment ? Number(payment.refundAmount || 0) : 0;
-    const maxRemainingRefundable = Math.max(0, paidTotal - prevRefunded);
+    // Tiền đang nằm trong lệnh hoàn hủy vé chưa xong cũng đã "có chủ", không được hoàn thêm lần nữa
+    const reservedInFlight = payment ? await this.loadInFlightCancellationRefund(payment.id) : 0;
+    const maxRemainingRefundable = Math.max(0, paidTotal - prevRefunded - reservedInFlight);
     const effectiveRefundAmount =
       paidTotal > 0 ? Math.min(Number(params.amount || 0), maxRemainingRefundable) : Number(params.amount || 0);
+
+    if (payment && effectiveRefundAmount <= 0 && reservedInFlight > 0) {
+      return {
+        success: false,
+        outcomeStatus: 'FAILED',
+        error: 'Số tiền còn lại của giao dịch đang được hoàn theo yêu cầu hủy vé, không thể hoàn thêm.',
+      };
+    }
 
     if (payment && effectiveRefundAmount <= 0) {
       this.logger.warn(
@@ -349,7 +325,7 @@ export class RefundService {
 
     // S-01: Hoàn một phần (160k trên 5M) BẮT BUỘC dùng '03', chỉ '02' khi hoàn toàn bộ
     const transactionType: '02' | '03' =
-      paidTotal > 0 && (effectiveRefundAmount < paidTotal || prevRefunded > 0) ? '03' : '02';
+      paidTotal > 0 && (effectiveRefundAmount < paidTotal || prevRefunded > 0 || reservedInFlight > 0) ? '03' : '02';
 
     let refundRes: any;
     try {
@@ -444,6 +420,7 @@ export class RefundService {
         success: false,
         outcomeStatus: 'FAILED',
         error: refundRes?.vnp_Message || `Response code: ${refundRes?.vnp_ResponseCode}`,
+        data: refundRes,
       };
     }
   }

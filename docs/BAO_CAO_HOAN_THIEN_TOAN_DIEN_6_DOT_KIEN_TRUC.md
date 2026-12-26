@@ -18,7 +18,7 @@
 | **Đợt 2** | **Vòng đời No-Show & Check-in muộn**<br>- `booking-presence`<br>- Presence Event Store & Khóa bi quan | Module hoàn thiện, actor SYSTEM `changedBy: null`, ân hạn 360p, bảo vệ hold COMMITTED | Dialog `LateCheckInDialog`, `PresenceTimeline` | Pass 100% (14 tests) |
 | **Đợt 3** | **Hỗ trợ tạm thời & Bàn giao chính**<br>- `booking-coverage`<br>- Grant 15m–24h, check availability | Grant lifecycle, event log, auto revoke, permanent transfer | Client API `booking-coverage.api.ts`, Dialogs `TemporaryCoverageDialog`, `PermanentTransferDialog` | Pass 100% (9 tests) |
 | **Đợt 4** | **Nhiệm vụ phục vụ, SLA & Bằng chứng**<br>- `guest-work`<br>- `guest-conversations` | Task coordination, SLA Response/Resolution, nguyên tắc 4-Eyes, chuỗi sự kiện bằng chứng bất biến | Client API `guest-work.api.ts`, `guest-conversations.api.ts`, Trang `/my-tasks` | Pass 100% (6 tests) |
-| **Đợt 5** | **Đánh giá của khách & Bảng điểm KPI**<br>- `staff-kpi`<br>- `guest-staff-reviews` | 8 tiêu chí chuẩn 100đ, tái cân bằng trọng số khi thiếu dữ liệu, phát hiện `LOW_SAMPLE`, Quản lý điều chỉnh | Client API `staff-kpi.api.ts`, `guest-staff-reviews.api.ts`, Form `StaffRatingForm`, Trang `/my-kpi`, `/kpi-management` | Pass 100% (7 tests) |
+| **Đợt 5** | **Đánh giá của khách & Bảng điểm KPI**<br>- `staff-kpi`<br>- `guest-staff-reviews` | 4 tiêu chí, cộng dồn theo ca thực tế, không điểm sàn, không trần 100 | Client API `staff-kpi.api.ts`, `guest-staff-reviews.api.ts`, Form `StaffRatingForm`, Trang `/my-kpi`, `/kpi-management` | Pass 100% (7 tests) |
 | **Đợt 6** | **Phân quyền khách sạn & Kiểm soát truy cập**<br>- `hotel-access-policy`<br>- Hotel Access Policy Service | Phân quyền truy cập đa cấp: Owner, Manager, Staff, Customer. Chặn can thiệp chéo khách sạn | Tích hợp RBAC Guards trên toàn bộ endpoints mới | Pass 100% |
 
 ---
@@ -75,21 +75,16 @@
   - `src/guest-conversations/guest-conversations.controller.ts`
   - `database/migration_guest_work_and_messages.sql`
 
-### 2.5. ĐỢT 5: Đánh giá nhân sự theo 4 giai đoạn & Bảng điểm KPI chuẩn hóa 100 điểm
+### 2.5. ĐỢT 5: Đánh giá nhân sự theo 4 giai đoạn & Bảng điểm KPI cộng dồn theo 4 tiêu chí
 - **Nghiệp vụ triển khai:**
   - Khách hàng đánh giá nhân sự 1–5 sao theo 4 giai đoạn độc lập: `PRE_ARRIVAL`, `CHECK_IN`, `IN_STAY`, `CHECK_OUT`. Hệ thống tự động xác định chính xác nhân sự đã phục vụ ở từng giai đoạn (`getEligibleReviewTargets`).
-  - Bảng điểm KPI 100 điểm theo 8 tiêu chí chuẩn:
-    1. `FIRST_RESPONSE_SLA` (10đ)
-    2. `PRE_ARRIVAL_PREP` (10đ)
-    3. `CHECKIN_CHECKOUT_PROCESS` (15đ)
-    4. `SERVICE_REQUEST_SLA` (15đ)
-    5. `COMPLAINT_RESOLUTION` (10đ)
-    6. `COMPLIANCE_ACCURACY` (10đ)
-    7. `GUEST_RATING` (20đ)
-    8. `MANAGER_EVALUATION` (10đ)
-  - **Cơ chế tái cân bằng trọng số (Weight Rebalancing):** Khi một tiêu chí không phát sinh dữ liệu trong kỳ (ví dụ không có khách No-show hoặc không có khiếu nại), hệ thống tự động gán `eligible = false` và chuẩn hóa trọng số của các tiêu chí còn lại về thang 100, bảo đảm nhân sự không bị trừ điểm oan.
-  - **Cảnh báo mẫu nhỏ:** Khi tổng số mẫu đánh giá dưới 3, hệ thống tự động gắn cờ cảnh báo `LOW_SAMPLE` để Quản lý xem xét khách quan.
-  - Quy trình phê duyệt kỳ KPI (`approvePeriod`) và điều chỉnh điểm Quản lý (`requestAdjustment`) có ghi nhận chứng cứ và lưu vết kiểm toán.
+  - Bảng điểm KPI lễ tân chỉ gồm 4 tiêu chí, tính theo từng đơn (`src/staff-scoring`):
+    1. `ONLINE_BOOKING_SUPPORT` – Hỗ trợ khách đặt phòng online thành công (8đ)
+    2. `CHECK_IN` – Hỗ trợ khách thực hiện check-in (10đ)
+    3. `IN_STAY_SERVICE` – Phục vụ khách trong thời gian lưu trú (10đ)
+    4. `CHECK_OUT` – Làm thủ tục check-out cho khách (10đ)
+  - Tổng điểm là phép cộng, không có điểm sàn và không giới hạn ở 100. Mỗi nhân viên chỉ nhận điểm cho phần mình làm.
+  - Khách hủy đơn thì điểm của đơn đó mất ở cả 4 tiêu chí; kỳ đã duyệt quay về dự thảo để Quản lý duyệt lại.
 - **File backend cốt lõi:**
   - `src/staff-kpi/kpi-calculation.service.ts`
   - `src/staff-kpi/guest-staff-reviews.service.ts`
@@ -119,7 +114,7 @@
 | **INV-02** | VNPay IPN, QueryDr, chống thanh toán trùng lặp | Chữ ký điện tử, transaction và outbox giữ nguyên. Lỗi phân công không làm rollback thanh toán tiền. |
 | **INV-03** | Inventory tính hold COMMITTED + HELD | Giữ nguyên kho phòng, không giải phóng COMMITTED khi No-show, không trừ tồn kho lần 2 khi check-in muộn. |
 | **INV-04** | Hủy booking và hoàn tiền qua CancellationsService | Không biến No-show thành CANCELLED; không gọi releaseCommittedHold ngoài quy trình hoàn tiền được duyệt. |
-| **INV-05** | Booking tại quầy `POST /bookings/front-desk` | Giữ nguyên luồng tại quầy, không âm thầm gộp vào luồng thanh toán VNPay. |
+| **INV-05** | Mọi đơn đều đặt online | Đã bỏ luồng đặt tại quầy / qua điện thoại; khách đến khách sạn cũng đặt trên website. |
 | **INV-06** | CRUD khách sạn, phòng, dịch vụ | Các trường dữ liệu mới bổ sung theo phương thức mở rộng (additive/optional), không phá vỡ DTO cũ. |
 | **INV-07** | Migration và dữ liệu cũ | Tương thích ngược: toàn bộ cột mới có giá trị default hợp lệ hoặc nullable, hỗ trợ legacy data không có handledBy. |
 | **INV-08** | Không phân công kép, Single-Writer outbox | Duy nhất Coordinator ghi nhận phân công chính thức; loại bỏ phân công trực tiếp tại BookingsService. |
@@ -144,8 +139,8 @@
 
 ### 4.3. Danh mục Pages mới trên Dashboard
 1. `src/app/(dashboard)/my-tasks/page.tsx`: Giao diện danh sách nhiệm vụ phục vụ, nhận việc, bắt đầu làm, báo hoàn tất kèm minh chứng, theo dõi hạn SLA.
-2. `src/app/(dashboard)/my-kpi/page.tsx`: Giao diện tra cứu bảng điểm KPI cá nhân, tổng điểm 100đ, độ phủ dữ liệu, chi tiết 8 tiêu chí và trạng thái tái cân bằng trọng số.
-3. `src/app/(dashboard)/kpi-management/page.tsx`: Bảng điều khiển Quản lý phê duyệt KPI toàn khách sạn, tính toán lại, và điều chỉnh điểm (delta) có kiểm toán.
+2. `src/app/(dashboard)/my-kpi/page.tsx`: Giao diện tra cứu bảng điểm KPI cá nhân, tổng điểm cộng dồn và số ca của 4 tiêu chí.
+3. `src/app/(dashboard)/kpi-management/page.tsx`: Bảng điều khiển Quản lý phê duyệt KPI toàn khách sạn, tính toán lại theo 4 tiêu chí.
 4. `src/components/dashboard/Sidebar.tsx`: Bổ sung các menu điều hướng trực quan: "Nhiệm Vụ Phục Vụ", "KPI Của Tôi", "Quản Lý KPI".
 
 ---

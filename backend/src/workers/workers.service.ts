@@ -1,3 +1,4 @@
+import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { DataSource, EntityManager, In, LessThanOrEqual } from 'typeorm';
@@ -22,7 +23,9 @@ import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
 import { BookingStatusLog } from '../bookings/entities/booking-status-log.entity';
 import { GuestWorkService } from '../guest-work/guest-work.service';
 import { BookingAssignmentService } from '../booking-assignment/booking-assignment.service';
+import { LargeOrderSupportService } from '../large-order-support/large-order-support.service';
 import { PromotionsService } from '../promotions/promotions.service';
+import { InStayPromotionBalanceCompensationService } from '../promotions/in-stay-benefit-compensation.service';
 import { BookingPriceQuote } from '../promotions/entities/booking-price-quote.entity';
 import { PromotionCampaign } from '../promotions/entities/promotion-campaign.entity';
 import {
@@ -36,6 +39,7 @@ import {
   UNPAID_ABANDON_CANCEL_MS,
 } from '../payments/services/booking-abuse-guard.service';
 import { BOOKING_DOMAIN_EVENTS } from '../common/events/booking-domain-event-registry';
+import { ExtraGuestSurchargeService } from '../extra-guest-surcharge/extra-guest-surcharge.service';
 import { PostCheckoutCleaningService } from '../housekeeping/post-checkout-cleaning.service';
 
 @Injectable()
@@ -45,6 +49,10 @@ export class WorkersService {
   private isProcessingExpiry = false;
   private isProcessingTwoHourCancel = false;
   private isProcessingReconciliation = false;
+  private isCheckingLargeOrders = false;
+  private isCompensatingGuests = false;
+  private isReleasingWalletHolds = false;
+  private isSweepingExtraGuestInvoices = false;
   private isProcessingHousekeepingAlert = false;
   private isProcessingEmailRetry = false;
   private isProcessingStuckRefunds = false;
@@ -69,6 +77,14 @@ export class WorkersService {
     private readonly reliableEmailService?: ReliableEmailNotificationService,
     @Optional()
     private readonly pendingRefundWorker?: PendingRefundReconciliationWorkerService,
+    @Optional()
+    private readonly largeOrderSupportService?: LargeOrderSupportService,
+    @Optional()
+    private readonly inStayCompensationService?: InStayPromotionBalanceCompensationService,
+    @Optional()
+    private readonly walletService?: CustomerWalletService,
+    @Optional()
+    private readonly extraGuestSurchargeService?: ExtraGuestSurchargeService,
   ) {}
 
   /**
@@ -265,6 +281,7 @@ export class WorkersService {
               if (assignRes && (assignRes.success || assignRes.staffUserId)) {
                 await this.guestWorkService.ensurePreArrivalTaskForBooking(String(payload.bookingId));
               }
+              await this.assignLargeOrderSupport(String(payload.bookingId));
               break;
             }
 
@@ -474,42 +491,20 @@ export class WorkersService {
             }
 
             case 'refund.process': {
-              const refundRes = await this.refundService.processRefund({
-                paymentId: payload.paymentId,
-                txnRef: payload.txnRef,
-                amount: Number(payload.amount),
-                transactionNo: payload.transactionNo,
-                transactionDate: payload.transactionDate,
-                createBy: 'SYSTEM_REFUND_WORKER',
-                reason: payload.reason,
-                idempotencyKey: payload.idempotencyKey || `cancel:${payload.requestId || payload.txnRef}`,
-              });
-
-              if (refundRes.success) {
-                this.realtimeGateway.emitRefundStatusChanged({
-                  paymentId: payload.paymentId,
-                  status: 'REFUNDED',
-                  amount: payload.amount,
-                });
-                if (this.pendingRefundWorker) {
-                  await this.pendingRefundWorker.dispatchBookingRefundSuccessEmailByIds({
-                    bookingId: payload.bookingId ? String(payload.bookingId) : null,
-                    paymentId: payload.paymentId ? String(payload.paymentId) : null,
-                    txnRef: payload.txnRef ? String(payload.txnRef) : null,
-                    refundAmount: Number(payload.amount || 0),
-                    cancelReason: payload.reason,
-                    providerRef: refundRes.providerRef,
-                  });
-                }
-              } else if (refundRes.outcomeStatus === 'UNKNOWN_RECONCILE') {
-                this.logger.warn(
-                  `[Worker] Giao dịch hoàn hủy đơn ${payload.txnRef} ở trạng thái UNKNOWN_RECONCILE do sự cố kết nối — sẽ được PendingRefundReconciliationWorkerService tự động đối soát qua QueryDr ngay khi mạng ổn định.`,
-                );
-              } else {
-                throw new Error(
-                  `VNPay refund failed: ${refundRes.error || 'Unknown error'}`,
-                );
+              if (!this.pendingRefundWorker) {
+                throw new Error('Chưa cấu hình bộ xử lý hoàn tiền.');
               }
+              await this.pendingRefundWorker.handleRefundProcessEvent(payload);
+              break;
+            }
+
+            case 'refund.settled': {
+              if (!this.pendingRefundWorker) {
+                throw new Error('Chưa cấu hình bộ xử lý hoàn tiền.');
+              }
+              await this.pendingRefundWorker.handleRefundSettledEvent(
+                String(payload.refundOrderId),
+              );
               break;
             }
 
@@ -906,6 +901,76 @@ export class WorkersService {
   }
 
   /**
+   * Đơn trên 3 vé phải có thêm nhân viên hỗ trợ. Luồng riêng: lỗi ở đây không làm hỏng việc phân công chính,
+   * lượt rà soát 5 phút sẽ thử lại.
+   */
+  private async assignLargeOrderSupport(bookingId: string): Promise<void> {
+    try {
+      await this.largeOrderSupportService?.ensureSupportForBooking(bookingId);
+    } catch (err: any) {
+      this.logger.error(`[Worker] Lỗi cử nhân viên hỗ trợ đơn #${bookingId}: ${err.message}`);
+    }
+  }
+
+  @Interval(300000)
+  async handlePeriodicLargeOrderSupport() {
+    if (this.isCheckingLargeOrders || !this.largeOrderSupportService) return;
+    this.isCheckingLargeOrders = true;
+    try {
+      await this.largeOrderSupportService.ensureSupportForOpenOrders();
+    } catch (err: any) {
+      this.logger.error(`[Worker] Lỗi rà soát nhân viên hỗ trợ đơn nhiều vé: ${err.message}`);
+    } finally {
+      this.isCheckingLargeOrders = false;
+    }
+  }
+
+  /**
+   * Chương trình giảm giá vừa tới ngày bắt đầu, hoặc khách vừa nhận phòng giữa đợt:
+   * cộng tiền bù vào ví cho khách đã thanh toán trước. Đã cộng rồi thì lượt sau bỏ qua.
+   */
+  @Interval(300000)
+  async compensateGuestsOfRunningCampaigns() {
+    if (this.isCompensatingGuests || !this.inStayCompensationService) return;
+    this.isCompensatingGuests = true;
+    try {
+      await this.inStayCompensationService.compensateGuestsOfRunningCampaigns();
+    } catch (err: any) {
+      this.logger.error(`[Worker] Lỗi cộng tiền bù khuyến mãi vào ví khách: ${err.message}`);
+    } finally {
+      this.isCompensatingGuests = false;
+    }
+  }
+
+  /** Đơn hết giờ hoặc bị hủy mà còn giữ tiền ví thì trả về ví cho khách. */
+  @Interval(60000)
+  async releaseAbandonedWalletHolds() {
+    if (this.isReleasingWalletHolds || !this.walletService) return;
+    this.isReleasingWalletHolds = true;
+    try {
+      await this.walletService.releaseAbandonedHolds();
+    } catch (err: any) {
+      this.logger.error(`[Worker] Lỗi trả tiền ví của đơn không thanh toán: ${err.message}`);
+    } finally {
+      this.isReleasingWalletHolds = false;
+    }
+  }
+
+  /** Phiếu phụ thu khách ở thêm: hỏi lại giao dịch VNPay bị treo và theo dõi các khoản hoàn. */
+  @Interval(60000)
+  async sweepExtraGuestInvoices() {
+    if (this.isSweepingExtraGuestInvoices || !this.extraGuestSurchargeService) return;
+    this.isSweepingExtraGuestInvoices = true;
+    try {
+      await this.extraGuestSurchargeService.sweep();
+    } catch (err: any) {
+      this.logger.error(`[Worker] Lỗi xử lý phiếu phụ thu khách ở thêm: ${err.message}`);
+    } finally {
+      this.isSweepingExtraGuestInvoices = false;
+    }
+  }
+
+  /**
    * 5. WORKER GỬI BÙ CÁC THÔNG BÁO GMAIL BỊ CHƯA GỬI ĐƯỢC DO RỚT MẠNG / MẤT ĐIỆN (Mỗi 15 giây)
    * - Chỉ gửi các bản ghi đang `PENDING` (`sent_at IS NULL`).
    * - Bản ghi nào đã `SENT` tuyệt đối không bao giờ gửi lại!
@@ -926,9 +991,8 @@ export class WorkersService {
   }
 
   /**
-   * 6. WORKER ĐỐI SOÁT TỰ ĐỘNG CÁC GIAO DỊCH HOÀN TIỀN BỊ TREO (`REFUND_PENDING` / `UNKNOWN_RECONCILE`) (Mỗi 20 giây)
-   * - Tự động đối soát qua QueryDr khi mạng ổn định trở lại để không bao giờ hoàn trùng 2 lần,
-   *   chốt `REFUNDED` và gửi Gmail thông báo kết quả hủy / hoàn tiền cho khách hàng.
+   * 6. WORKER GỬI & ĐỐI SOÁT LỆNH HOÀN TIỀN TRONG SỔ `booking_refund_orders` (Mỗi 20 giây)
+   * - Tự động hỏi QueryDr để không hoàn trùng 2 lần, chỉ chốt `REFUNDED` và gửi Gmail khi tiền đã về khách.
    */
   @Interval(20000)
   async sweepStuckRefundTransactions() {
@@ -936,10 +1000,7 @@ export class WorkersService {
     this.isProcessingStuckRefunds = true;
     try {
       if (this.pendingRefundWorker) {
-        await this.pendingRefundWorker.sweepAndReconcileStuckRefunds({
-          minStaleSeconds: 15,
-          limit: 15,
-        });
+        await this.pendingRefundWorker.sweepAndReconcileStuckRefunds({ limit: 15 });
       }
       await this.reconcileStuckPromotionRefundIntents(20, 10);
     } catch (err: any) {

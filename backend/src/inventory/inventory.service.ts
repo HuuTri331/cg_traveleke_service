@@ -128,7 +128,26 @@ export class InventoryService {
       multiLineDelta = 0;
     }
 
-    return Math.max(0, Number(result?.occupied || 0) + Number(legacy?.occupied || 0) + multiLineDelta);
+    // Khách đã đổi sang phòng khác hoặc đã nhận hoàn tiền thì đơn không còn giữ chỗ cho căn phòng hỏng,
+    // nhưng căn đó chưa sửa xong thì chưa bán lại được
+    const [broken] = await em.query(
+      `SELECT COUNT(DISTINCT i.defective_unit_id) AS brokenRooms
+       FROM checkin_room_incidents i
+       INNER JOIN bookings b ON b.id = i.booking_id
+       INNER JOIN room_units u ON u.id = i.defective_unit_id
+       WHERE i.room_type_id = ? AND i.status IN ('REFUNDED_NO_ROOM', 'COMPENSATED_SWAPPED_CHECKED_IN')
+         AND u.operational_status = 'OUT_OF_ORDER'
+         AND b.check_in_at < ? AND b.check_out_at > ?`,
+      [roomId, checkOutAt, checkInAt],
+    );
+
+    return Math.max(
+      0,
+      Number(result?.occupied || 0) +
+        Number(legacy?.occupied || 0) +
+        multiLineDelta +
+        Number(broken?.brokenRooms || 0),
+    );
   }
 
   /**

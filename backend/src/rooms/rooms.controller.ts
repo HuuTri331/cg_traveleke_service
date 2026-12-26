@@ -87,6 +87,19 @@ export class RoomsController {
     return this.roomsService.getRoomServices(Number(id));
   }
 
+  @Get(':id/price-edit-lock')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN', 'EMPLOYEE')
+  async getPriceEditLock(@Param('id') id: string, @CurrentUser() user: User) {
+    const room = await this.roomsService.findOne(id);
+    if (user.role === 'EMPLOYEE' && !(await this.roomsService.isHotelManager(user.id, room.hotelId))) {
+      throw new ForbiddenException(
+        'Chỉ Quản lý khách sạn (MANAGER) hoặc Quản trị viên mới được xem điều kiện sửa giá phòng.',
+      );
+    }
+    return this.roomsService.getPriceEditLock(room);
+  }
+
   @Patch([':id', 'hotel/:hotelId/:id'])
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('ADMIN', 'EMPLOYEE')

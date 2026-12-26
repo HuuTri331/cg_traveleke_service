@@ -7,6 +7,7 @@ import {
 import {
   affectsRoomCharge,
   computeSingleRoomNightDiscount,
+  hasCampaignBenefitPeriodStarted,
   hasRemainingCampaignBudget,
 } from './promotion-engine';
 
@@ -81,30 +82,14 @@ export function doesRoomCampaignMatchRentedRoomType(
   return targetIds.includes(String(roomTypeId));
 }
 
-function resolveCampaignBookingAllowance(
-  camp: PromotionCampaign,
-  alreadyUsedInBooking: number,
-): number {
-  let cap = Number.MAX_SAFE_INTEGER;
-  if (
-    camp.maxDiscountPerBooking !== null &&
-    camp.maxDiscountPerBooking !== undefined &&
-    Number(camp.maxDiscountPerBooking) > 0
-  ) {
-    cap = Math.min(
-      cap,
-      Math.max(0, Math.round(Number(camp.maxDiscountPerBooking)) - alreadyUsedInBooking),
-    );
-  }
-  if (camp.budgetTotal !== null && camp.budgetTotal !== undefined) {
-    const availBudget =
-      Math.round(Number(camp.budgetTotal)) -
-      Math.round(Number(camp.budgetReserved || 0)) -
-      Math.round(Number(camp.budgetConsumed || 0)) +
-      Math.round(Number(camp.budgetReversed || 0));
-    cap = Math.min(cap, Math.max(0, availBudget));
-  }
-  return Math.max(0, cap);
+function resolveRemainingCampaignBudget(camp: PromotionCampaign): number {
+  if (camp.budgetTotal === null || camp.budgetTotal === undefined) return Number.MAX_SAFE_INTEGER;
+  const availBudget =
+    Math.round(Number(camp.budgetTotal)) -
+    Math.round(Number(camp.budgetReserved || 0)) -
+    Math.round(Number(camp.budgetConsumed || 0)) +
+    Math.round(Number(camp.budgetReversed || 0));
+  return Math.max(0, availBudget);
 }
 
 /**
@@ -124,7 +109,6 @@ export function calculatePostPaymentRoomNightCompensation(params: {
   bookingPaidAt: Date | null;
   hasConfirmedCheckoutQuotes?: boolean;
   stayNights: string[];
-  totalGuests: number;
   rentedUnits: RentedRoomCompensationUnit[];
   checkoutCampaignsAppliedOnRoom: Set<string>;
   checkoutDiscountByRoomTypeNight: Map<string, number>;
@@ -132,7 +116,7 @@ export function calculatePostPaymentRoomNightCompensation(params: {
   priorGrantedByRoomTypeNight: Map<string, number>;
   alreadyGrantedDedupeKeys: Set<string>;
   bookingId: string;
-  bookingUsedByCampaign: Map<string, number>;
+  now?: Date;
 }): {
   lines: PostPaymentRoomNightSupportLine[];
   totalRoomSupportAmount: number;
@@ -141,7 +125,6 @@ export function calculatePostPaymentRoomNightCompensation(params: {
     campaign,
     bookingPaidAt,
     stayNights,
-    totalGuests,
     rentedUnits,
     checkoutCampaignsAppliedOnRoom,
     checkoutDiscountByRoomTypeNight,
@@ -149,13 +132,16 @@ export function calculatePostPaymentRoomNightCompensation(params: {
     priorGrantedByRoomTypeNight,
     alreadyGrantedDedupeKeys,
     bookingId,
-    bookingUsedByCampaign,
   } = params;
 
   if (!campaign || campaign.status !== PromotionCampaignStatus.ACTIVE) {
     return { lines: [], totalRoomSupportAmount: 0 };
   }
   if (!isStrictlyRoomNightRentalCampaign(campaign)) {
+    return { lines: [], totalRoomSupportAmount: 0 };
+  }
+  // Chương trình bật sẵn nhưng chưa tới ngày bắt đầu: chưa cộng tiền
+  if (!hasCampaignBenefitPeriodStarted(campaign, params.now)) {
     return { lines: [], totalRoomSupportAmount: 0 };
   }
 
@@ -170,21 +156,11 @@ export function calculatePostPaymentRoomNightCompensation(params: {
     return { lines: [], totalRoomSupportAmount: 0 };
   }
 
-  const totalRentedRooms = rentedUnits.reduce((s, u) => s + u.quantity, 0);
   const totalRoomBase = rentedUnits.reduce(
     (s, u) => s + u.baseRatePerNight * u.quantity * stayNights.length,
     0,
   );
 
-  if (stayNights.length < Number(campaign.minNights || 1)) {
-    return { lines: [], totalRoomSupportAmount: 0 };
-  }
-  if (totalRentedRooms < Number(campaign.minRooms || 1)) {
-    return { lines: [], totalRoomSupportAmount: 0 };
-  }
-  if (Math.max(1, totalGuests) < Number(campaign.minGuests || 1)) {
-    return { lines: [], totalRoomSupportAmount: 0 };
-  }
   if (totalRoomBase < Number(campaign.minOrderAmount || 0)) {
     return { lines: [], totalRoomSupportAmount: 0 };
   }
@@ -217,21 +193,9 @@ export function calculatePostPaymentRoomNightCompensation(params: {
       1,
       roomTypeQtyTotals.get(unit.roomTypeId) || unit.quantity,
     );
-    const maxNightsLimitRaw = (
-      campaign.packageConfig as { maxDiscountedNights?: number } | null
-    )?.maxDiscountedNights;
-    const maxDiscountedNights =
-      maxNightsLimitRaw !== undefined &&
-      maxNightsLimitRaw !== null &&
-      Number(maxNightsLimitRaw) > 0
-        ? Math.floor(Number(maxNightsLimitRaw))
-        : Number.MAX_SAFE_INTEGER;
     const overlappingNights: RoomNightSupportNightDetail[] = [];
 
     for (const nightDate of stayNights) {
-      if (overlappingNights.length >= maxDiscountedNights) {
-        break;
-      }
       if (!(nightDate >= campaign.stayStartDate && nightDate < campaign.stayEndExclusiveDate)) {
         continue;
       }
@@ -259,15 +223,9 @@ export function calculatePostPaymentRoomNightCompensation(params: {
       let missingDelta = Math.max(0, campaignFullNightDiscount - alreadyEnjoyedDiscount);
       if (missingDelta <= 0) continue;
 
-      const alreadyUsedForCamp = bookingUsedByCampaign.get(String(campaign.id)) || 0;
-      const remainingAllowance = resolveCampaignBookingAllowance(
-        campaign,
-        alreadyUsedForCamp,
-      );
-      missingDelta = Math.min(missingDelta, remainingAllowance);
+      missingDelta = Math.min(missingDelta, resolveRemainingCampaignBudget(campaign));
       if (missingDelta <= 0) continue;
 
-      bookingUsedByCampaign.set(String(campaign.id), alreadyUsedForCamp + missingDelta);
       overlappingNights.push({
         nightDate,
         baseNightAmount,

@@ -12,12 +12,10 @@ import { Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
-  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   MaxLength,
-  Min,
   ValidateNested,
 } from 'class-validator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -25,6 +23,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { User } from '../users/entities/user.entity';
+import { ArrivedGuestsDto } from './dto/arrived-guests.dto';
 import { OrderBatchCheckInService } from './services/order-batch-checkin.service';
 
 export class TicketUnitAssignmentItemDto {
@@ -54,7 +53,7 @@ export class AllocateOrderTicketsDto {
   commandId?: string;
 }
 
-export class BatchOrderCheckInDto {
+export class BatchOrderCheckInDto extends ArrivedGuestsDto {
   @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
@@ -71,12 +70,6 @@ export class BatchOrderCheckInDto {
   representativeName?: string;
 
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  arrivedGuestCount?: number;
-
-  @IsOptional()
   @IsString()
   @MaxLength(500)
   note?: string;
@@ -87,7 +80,7 @@ export class BatchOrderCheckInDto {
   commandId?: string;
 }
 
-export class CompleteWaitingTicketsCheckInDto {
+export class CompleteWaitingTicketsCheckInDto extends ArrivedGuestsDto {
   @IsOptional()
   @IsArray()
   @IsString({ each: true })

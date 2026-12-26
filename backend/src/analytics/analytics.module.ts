@@ -10,12 +10,14 @@ import { HotelRoomBookingCustomersStatsService } from './hotel-room-booking-cust
 import { HotelPaidAndCancelledOrdersStatsService } from './hotel-paid-and-cancelled-orders-stats.service';
 import { StaffPerformanceStatisticsService } from './staff-performance-statistics.service';
 import { AnalyticsController } from './analytics.controller';
+import { StaffScoringModule } from '../staff-scoring/staff-scoring.module';
 import { RateLimitModule } from '../rate-limit/rate-limit.module';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([HotelTrackingEntity, Hotel]),
     RateLimitModule,
+    StaffScoringModule,
   ],
   controllers: [AnalyticsController],
   providers: [

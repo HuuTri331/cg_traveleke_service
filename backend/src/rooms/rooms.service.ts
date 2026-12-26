@@ -21,8 +21,16 @@ import { SearchRoomDto } from './dto/search-room.dto';
 import { RoomServiceAssignment } from './entities/room-service-assignment.entity';
 import { RoomService } from '../services/entities/room-service.entity';
 import { PromotionCampaign } from '../promotions/entities/promotion-campaign.entity';
-import { affectsRoomCharge, hasCampaignEnded } from '../promotions/promotion-engine';
+import { hasCampaignEnded } from '../promotions/promotion-engine';
 import { normalizePagination, buildPaginationMeta } from '../common/pagination';
+import {
+  assertRoomPriceCanChange,
+  campaignDiscountsRoomRent,
+  getRoomPriceEditLock,
+  RoomPriceEditLock,
+} from './room-price-change-policy';
+import { assertRoomCapacityConfig } from './room-occupancy-policy';
+import { getDiscountReviewWarning } from '../promotions/room-price-change-discount-review';
 import {
   buildLegacyServiceIdsAssignments,
   buildTieredRoomServiceAssignments,
@@ -36,6 +44,9 @@ import {
 } from './room-service-tier-policy';
 
 export const MAX_ROOM_IMAGES = 5;
+
+/** Tổng số người tối đa của phòng; hạng phòng cũ chưa khai thì là người lớn + trẻ em. */
+const MAX_GUESTS_SQL = 'COALESCE(room.max_guests, room.max_adults + room.max_children)';
 
 @Injectable()
 export class RoomsService {
@@ -341,6 +352,13 @@ export class RoomsService {
       ? await this.prepareTieredServiceAssignments(dto.hotelId, dto.serviceAssignments!)
       : await this.prepareLegacyCreateServiceAssignments(dto.hotelId, dto.serviceIds);
 
+    const occupancy = {
+      maxAdults: dto.maxAdults ?? 2,
+      maxChildren: dto.maxChildren ?? 0,
+      maxGuests: dto.maxGuests ?? (dto.maxAdults ?? 2) + (dto.maxChildren ?? 0),
+    };
+    assertRoomCapacityConfig(occupancy);
+
     const room = this.roomsRepository.create({
       hotelId: String(dto.hotelId),
       name: dto.name.trim(),
@@ -349,8 +367,7 @@ export class RoomsService {
       pricePerNight: String(dto.pricePerNight),
       checkInTime: dto.checkInTime ?? '14:00:00',
       checkOutTime: dto.checkOutTime ?? '12:00:00',
-      maxAdults: dto.maxAdults ?? 2,
-      maxChildren: dto.maxChildren ?? 0,
+      ...occupancy,
       totalRooms,
       availableRooms,
       bedCount: dto.bedCount ?? 1,
@@ -448,6 +465,12 @@ export class RoomsService {
     if (query.children !== undefined) {
       qb.andWhere('room.max_children >= :children', {
         children: query.children,
+      });
+    }
+
+    if (query.adults !== undefined || query.children !== undefined) {
+      qb.andWhere(`${MAX_GUESTS_SQL} >= :guests`, {
+        guests: Number(query.adults || 0) + Number(query.children || 0),
       });
     }
 
@@ -569,6 +592,12 @@ export class RoomsService {
     if (maxChildren !== undefined) {
       qb.andWhere('room.max_children >= :maxChildren', {
         maxChildren,
+      });
+    }
+
+    if (maxAdults !== undefined || maxChildren !== undefined) {
+      qb.andWhere(`${MAX_GUESTS_SQL} >= :guests`, {
+        guests: Number(maxAdults || 0) + Number(maxChildren || 0),
       });
     }
 
@@ -829,20 +858,6 @@ export class RoomsService {
       }
     }
 
-    const roomAppliesToCampaign = (camp: PromotionCampaign): boolean => {
-      if (!affectsRoomCharge(camp)) return false;
-      if (
-        camp.targetScope === 'ALL_ROOMS' ||
-        camp.packageConfig?.roomSelectionMode === 'ALL_ROOMS'
-      ) {
-        return true;
-      }
-      const targetIds = Array.isArray(camp.targetRoomIds)
-        ? camp.targetRoomIds.map((rId) => String(rId))
-        : [];
-      return targetIds.includes(String(room.id));
-    };
-
     const nonTerminalStatuses = new Set([
       'DRAFT',
       'SUBMITTED',
@@ -856,7 +871,7 @@ export class RoomsService {
       (c) =>
         nonTerminalStatuses.has(String(c.status)) &&
         !hasCampaignEnded(c, now) &&
-        roomAppliesToCampaign(c),
+        campaignDiscountsRoomRent(c, room.id),
     );
 
     if (activeOrUnendedPromos.length > 0) {
@@ -874,19 +889,53 @@ export class RoomsService {
       [room.id],
     );
     const pastBookingsCount = Number(historicalBookingRows?.[0]?.cnt || 0);
-    const pastPromosCount = campaigns.filter((c) => roomAppliesToCampaign(c)).length;
+    const pastPromosCount = campaigns.filter((c) => campaignDiscountsRoomRent(c, room.id)).length;
 
     return {
       hasHistoricalUsage: pastBookingsCount > 0 || pastPromosCount > 0,
     };
   }
 
-  async update(id: string, dto: UpdateRoomDto): Promise<Room> {
+  /** Cho màn hình sửa phòng biết ô giá có đang bị khoá không và vì sao. */
+  async getPriceEditLock(room: Room): Promise<RoomPriceEditLock> {
+    return getRoomPriceEditLock(this.roomsRepository.manager, room);
+  }
+
+  /** Các chương trình chưa chạy hoặc đang tạm dừng có mức giảm vượt ngưỡng theo giá phòng mới. */
+  private async findPromotionWarningsForNewPrice(
+    room: Room,
+    newPrice: number,
+  ): Promise<string[]> {
+    const campaigns = await this.roomsRepository.manager
+      .getRepository(PromotionCampaign)
+      .find({ where: { hotelId: String(room.hotelId) } });
+    const repricedRoom = { id: room.id, name: room.name, pricePerNight: newPrice };
+    return campaigns
+      .map((campaign) => getDiscountReviewWarning(campaign, [repricedRoom]))
+      .filter((warning): warning is string => warning !== null);
+  }
+
+  async update(
+    id: string,
+    dto: UpdateRoomDto,
+  ): Promise<Room & { promotionWarnings?: string[] }> {
     const room = await this.findOne(id);
 
     // Section III.3.2 (Hotel-first): room.hotelId lấy từ DB, tuyệt đối không cho DTO đổi khách sạn sở hữu của phòng
     if (dto.hotelId !== undefined && String(dto.hotelId) !== String(room.hotelId)) {
       throw new ForbiddenException('Không được phép thay đổi khách sạn sở hữu (hotelId) của phòng.');
+    }
+
+    // Kiểm tra trước mọi thay đổi khác; gửi lại đúng giá cũ thì không phải là đổi giá
+    const isPriceChanged =
+      dto.pricePerNight !== undefined && Number(dto.pricePerNight) !== Number(room.pricePerNight);
+    let promotionWarnings: string[] = [];
+    if (isPriceChanged) {
+      await assertRoomPriceCanChange(this.roomsRepository.manager, room);
+      promotionWarnings = await this.findPromotionWarningsForNewPrice(
+        room,
+        Number(dto.pricePerNight),
+      );
     }
 
     if (dto.name !== undefined) {
@@ -901,7 +950,7 @@ export class RoomsService {
       room.description = dto.description?.trim() ?? null;
     }
 
-    if (dto.pricePerNight !== undefined) {
+    if (isPriceChanged) {
       room.pricePerNight = String(dto.pricePerNight);
     }
 
@@ -919,6 +968,18 @@ export class RoomsService {
 
     if (dto.maxChildren !== undefined) {
       room.maxChildren = dto.maxChildren;
+    }
+
+    if (dto.maxGuests !== undefined) {
+      room.maxGuests = dto.maxGuests;
+    }
+    // Đơn đã đặt vẫn giữ đủ số khách trên vé khi sức chứa giảm, xem roomLimitOf ở stay-guest-count.ts
+    if (
+      dto.maxAdults !== undefined ||
+      dto.maxChildren !== undefined ||
+      dto.maxGuests !== undefined
+    ) {
+      assertRoomCapacityConfig(room);
     }
 
     if (dto.totalRooms !== undefined) {
@@ -1094,7 +1155,7 @@ export class RoomsService {
     try {
       const saved = await this.roomsRepository.save(room);
       (saved as any).services = await this.getRoomServices(Number(saved.id), saved.hotelId);
-      return saved;
+      return Object.assign(saved, { promotionWarnings });
     } catch (error) {
       this.rethrowDatabaseError(error);
     }

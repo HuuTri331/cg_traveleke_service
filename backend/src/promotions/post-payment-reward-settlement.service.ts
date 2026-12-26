@@ -124,6 +124,7 @@ const VALID_PAID_ORDER_STATUSES = new Set<string>([
  *   và có kỳ lưu trú trong hóa đơn `[checkInLocalDate, checkOutLocalDate)` giao với thời gian chương trình `[stayStartDate, stayEndExclusiveDate)`.
  * - Nếu kỳ lưu trú trong hóa đơn nằm ngoài đợt chương trình (VD: thanh toán 16/12, CT chạy 18–20/12, check-in từ 21/12)
  *   -> Chặn tuyệt đối (`STAY_OUTSIDE_PROMOTION_WINDOW`, `0đ`).
+ * - Suất dịch vụ đã phục vụ khách xong trước khi chương trình bắt đầu thì không bù, chỉ bù suất chưa dùng.
  * - Với dịch vụ trả phí: Nếu hóa đơn khách không mua dịch vụ -> `0đ`; nếu thuê Deluxe mua 3 vé Buffet -> bù đủ 3 vé;
  *   nếu thuê Suite được tặng 1 vé miễn phí (chỉ trả tiền 2 vé trong tổng 3 vé) -> chỉ bù đúng 2 vé đã trả tiền!
  */
@@ -448,28 +449,6 @@ export class PostPaymentRewardSettlementService {
       existingAccounts.map((a) => String(a.dedupeKey || '')).filter(Boolean),
     );
 
-    const bookingUsedByCampaign = new Map<string, number>();
-    for (const cq of confirmedQuotes) {
-      for (const ac of cq.appliedCampaigns || []) {
-        if (ac?.campaignId && Number(ac.discountAmount || 0) > 0) {
-          const cid = String(ac.campaignId);
-          bookingUsedByCampaign.set(
-            cid,
-            (bookingUsedByCampaign.get(cid) || 0) + Math.round(Number(ac.discountAmount)),
-          );
-        }
-      }
-    }
-    for (const gl of priorGrantLedgers) {
-      if (gl.campaignId && Number(gl.amountDelta || 0) > 0) {
-        const cid = String(gl.campaignId);
-        bookingUsedByCampaign.set(
-          cid,
-          (bookingUsedByCampaign.get(cid) || 0) + Math.round(Number(gl.amountDelta)),
-        );
-      }
-    }
-
     const checkoutDiscountByRoomTypeNight = new Map<string, number>();
     const checkoutCampaignsAppliedOnRoom = new Set<string>();
     for (const cq of confirmedQuotes) {
@@ -530,7 +509,6 @@ export class PostPaymentRewardSettlementService {
         campaign: camp,
         bookingPaidAt,
         stayNights,
-        totalGuests: Number(booking.totalGuests || 1),
         rentedUnits,
         checkoutCampaignsAppliedOnRoom,
         checkoutDiscountByRoomTypeNight,
@@ -538,7 +516,6 @@ export class PostPaymentRewardSettlementService {
         priorGrantedByRoomTypeNight,
         alreadyGrantedDedupeKeys,
         bookingId: String(booking.id),
-        bookingUsedByCampaign,
       });
       roomNightSupportLines.push(...calc.lines);
     }
@@ -576,7 +553,6 @@ export class PostPaymentRewardSettlementService {
           usedPaidServices,
           priorGrantedByUsageKey,
           alreadyGrantedDedupeKeys,
-          bookingUsedByCampaign,
         });
         paidServiceSupportLines.push(...calc.lines);
       }
@@ -868,8 +844,8 @@ export class PostPaymentRewardSettlementService {
 
         const freeDetail =
           svcLine.includedFreeUnitsExcluded > 0
-            ? ` (đặt ${svcLine.totalOrderedQuantity} vé, miễn phí theo hạng ${svcLine.includedFreeUnitsExcluded} vé, chỉ bù ${svcLine.paidQuantity} vé trả phí)`
-            : ` (${svcLine.paidQuantity} vé đã thanh toán)`;
+            ? ` (đặt ${svcLine.totalOrderedQuantity} vé, miễn phí theo hạng ${svcLine.includedFreeUnitsExcluded} vé, chỉ bù ${svcLine.paidQuantity} vé trả phí chưa dùng)`
+            : ` (${svcLine.paidQuantity} vé đã thanh toán, chưa dùng)`;
         const roomTag = svcLine.roomTypeName ? ` phòng ${svcLine.roomTypeName}` : '';
         const noteText = `Xét bù phần thưởng DV trả phí "${svcLine.serviceName}"${roomTag}${freeDetail} từ CT "${camp.name}" (${camp.code}) — cộng vào số dư khách hàng${extraNoteSuffix}`;
 
@@ -928,6 +904,7 @@ export class PostPaymentRewardSettlementService {
               totalOrderedQuantity: svcLine.totalOrderedQuantity,
               includedFreeUnitsExcluded: svcLine.includedFreeUnitsExcluded,
               paidQuantity: svcLine.paidQuantity,
+              servedBeforeCampaignQuantity: svcLine.servedBeforeCampaignQuantity,
               paidGrossAmount: svcLine.paidGrossAmount,
             },
           }),

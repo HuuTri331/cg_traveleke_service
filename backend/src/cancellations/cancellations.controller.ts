@@ -10,6 +10,12 @@ import {
 import { CancellationsService } from './cancellations.service';
 import { CreateCancellationRequestDto } from './dto/create-cancellation-request.dto';
 import { ReviewCancellationRequestDto } from './dto/review-cancellation-request.dto';
+import { ConfirmRefundOutcomeDto } from './dto/confirm-refund-outcome.dto';
+import {
+  AnswerRoomIncidentRefundDto,
+  RequestRoomIncidentRefundDto,
+} from './dto/room-incident-refund.dto';
+import { RoomIncidentRefundService } from './services/room-incident-refund.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -18,7 +24,10 @@ import { User } from '../users/entities/user.entity';
 
 @Controller('cancellations')
 export class CancellationsController {
-  constructor(private readonly cancellationsService: CancellationsService) {}
+  constructor(
+    private readonly cancellationsService: CancellationsService,
+    private readonly roomIncidentRefundService: RoomIncidentRefundService,
+  ) {}
 
   // =========================================================================
   // LUỒNG 1 (TÁCH RIÊNG): HỦY ĐƠN ĐẶT PHÒNG CHƯA THANH TOÁN (0 ₫)
@@ -82,6 +91,64 @@ export class CancellationsController {
     @CurrentUser() user: User,
   ) {
     return this.cancellationsService.reviewPaidBookingRequest(id, dto, user);
+  }
+
+  /**
+   * Danh sách vé của hóa đơn kèm số tiền được hoàn của từng vé
+   * GET /cancellations/paid/preview/:bookingId
+   */
+  @Get('paid/preview/:bookingId')
+  @UseGuards(JwtAuthGuard)
+  previewPaidBooking(@Param('bookingId') bookingId: string, @CurrentUser() user: User) {
+    return this.cancellationsService.previewPaidBooking(bookingId, user);
+  }
+
+  /**
+   * Lễ tân phụ trách / Quản lý / Admin chốt kết quả hoàn tiền sau khi tra cứu trên cổng VNPay
+   * PATCH /cancellations/paid/:id/refund-outcome
+   */
+  @Patch('paid/:id/refund-outcome')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN', 'EMPLOYEE')
+  confirmRefundOutcome(
+    @Param('id') id: string,
+    @Body() dto: ConfirmRefundOutcomeDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.cancellationsService.confirmRefundOutcome(id, dto, user);
+  }
+
+  // =========================================================================
+  // LUỒNG 3: PHÒNG GẶP SỰ CỐ LÚC CHECK-IN MÀ HẾT PHÒNG CÙNG HẠNG ĐỂ ĐỔI
+  // =========================================================================
+
+  /**
+   * Lễ tân lập yêu cầu hoàn tiền phòng gặp sự cố
+   * POST /cancellations/room-incidents/:incidentId/refund-request
+   */
+  @Post('room-incidents/:incidentId/refund-request')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN', 'EMPLOYEE')
+  requestRoomIncidentRefund(
+    @Param('incidentId') incidentId: string,
+    @Body() dto: RequestRoomIncidentRefundDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.roomIncidentRefundService.requestRefund(incidentId, dto.note, user);
+  }
+
+  /**
+   * Khách đồng ý hoặc không đồng ý hoàn tiền
+   * PATCH /cancellations/room-incident-refunds/:id/answer
+   */
+  @Patch('room-incident-refunds/:id/answer')
+  @UseGuards(JwtAuthGuard)
+  answerRoomIncidentRefund(
+    @Param('id') id: string,
+    @Body() dto: AnswerRoomIncidentRefundDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.roomIncidentRefundService.answer(id, dto.accept, user);
   }
 
   // =========================================================================

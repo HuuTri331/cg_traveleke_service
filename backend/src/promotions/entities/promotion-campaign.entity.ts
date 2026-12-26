@@ -82,17 +82,10 @@ export class PromotionCampaign {
   @Column({ name: 'stay_end_exclusive_date', type: 'varchar', length: 10 }) stayEndExclusiveDate!: string;
   @Column({ name: 'bookable_start_at', type: 'datetime', nullable: true }) bookableStartAt!: Date | null;
   @Column({ name: 'bookable_end_at', type: 'datetime', nullable: true }) bookableEndAt!: Date | null;
-  @Column({ name: 'service_start_hour', type: 'tinyint', unsigned: true, nullable: true }) serviceStartHour!: number | null;
-  @Column({ name: 'service_end_hour', type: 'tinyint', unsigned: true, nullable: true }) serviceEndHour!: number | null;
   @Column({ name: 'discount_type', type: 'varchar', length: 30, default: PromotionDiscountType.FIXED_AMOUNT })
   discountType!: PromotionDiscountType;
   @Column({ name: 'discount_value', type: 'decimal', precision: 15, scale: 2, default: 0 }) discountValue!: number;
   @Column({ name: 'floor_price', type: 'decimal', precision: 15, scale: 2, default: 0 }) floorPrice!: number;
-  @Column({ name: 'max_discount_per_night', type: 'decimal', precision: 15, scale: 2, nullable: true }) maxDiscountPerNight!: number | null;
-  @Column({ name: 'max_discount_per_booking', type: 'decimal', precision: 15, scale: 2, nullable: true }) maxDiscountPerBooking!: number | null;
-  @Column({ name: 'min_nights', type: 'smallint', unsigned: true, default: 1 }) minNights!: number;
-  @Column({ name: 'min_rooms', type: 'smallint', unsigned: true, default: 1 }) minRooms!: number;
-  @Column({ name: 'min_guests', type: 'smallint', unsigned: true, default: 1 }) minGuests!: number;
   @Column({ name: 'min_order_amount', type: 'decimal', precision: 15, scale: 2, default: 0 }) minOrderAmount!: number;
   @Column({ name: 'benefit_kind', type: 'varchar', length: 40, default: BenefitKind.ROOM_PRICE_ADJUSTMENT }) benefitKind!: BenefitKind;
   @Column({ name: 'existing_bookings_eligible', type: 'boolean', default: true }) existingBookingsEligible!: boolean;

@@ -31,18 +31,17 @@ export class StaffKpiPeriodScore {
   @Column({ name: 'period_key', type: 'varchar', length: 20 })
   periodKey!: string;
 
-  @Column({ name: 'policy_version', type: 'varchar', length: 20, default: 'v1.0' })
+  @Column({ name: 'policy_version', type: 'varchar', length: 20, default: 'v2.0' })
   policyVersion!: string;
 
   @Column({ name: 'calculation_version', type: 'int', unsigned: true, default: 1 })
   calculationVersion!: number;
 
-  @Column({ name: 'total_score', type: 'decimal', precision: 5, scale: 2, default: 0 })
+  /** Tổng điểm cộng dồn của 4 tiêu chí: không có điểm sàn, không giới hạn ở 100. */
+  @Column({ name: 'total_score', type: 'decimal', precision: 12, scale: 2, default: 0 })
   totalScore!: number;
 
-  @Column({ name: 'coverage_ratio', type: 'decimal', precision: 5, scale: 2, default: 100 })
-  coverageRatio!: number;
-
+  /** Tổng số ca đã làm trong kỳ. */
   @Column({ name: 'sample_count', type: 'int', unsigned: true, default: 0 })
   sampleCount!: number;
 

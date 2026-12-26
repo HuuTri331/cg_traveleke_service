@@ -21,6 +21,13 @@ import {
   assertBookingOperator,
   assertCommittedEntitlement,
 } from '../bookings/services/booking-operation-policy';
+import {
+  ArrivedGuestsInput,
+  describeArrivedGuests,
+  noteWithGuests,
+  recordArrivedGuests,
+  summarizeOrderGuests,
+} from '../bookings/services/stay-guest-count';
 import { HotelStaff } from '../hotel-staff/entities/hotel-staff.entity';
 import {
   HousekeepingTask,
@@ -380,7 +387,7 @@ export function evaluateEarlyCheckInUnitEligibility(
   };
 }
 
-export interface ExecuteEarlyCheckInInput {
+export interface ExecuteEarlyCheckInInput extends ArrivedGuestsInput {
   unitId?: string;
   assignments?: Array<{ ticketId?: string; unitId: string }>;
   acknowledgeEarlyFeeCollected?: boolean;
@@ -1034,6 +1041,8 @@ export class EarlyCheckInLifecycleService {
 
         const targetUnitIds: string[] = [];
         const activeTickets = tickets.filter((t) => t.ticketStatus !== OrderTicketStatus.CANCELLED);
+        // Ghi số khách thực tế đến ở từng phòng (có thể ít hơn số khách trên hóa đơn)
+        await recordArrivedGuests(manager, booking, tickets, activeTickets, dto);
 
         if (activeTickets.length > 0) {
           for (let idx = 0; idx < activeTickets.length; idx += 1) {
@@ -1363,6 +1372,7 @@ export class EarlyCheckInLifecycleService {
               ? 'Lễ tân trực thay được ủy quyền thực hiện'
               : 'Quản lý khách sạn thực hiện';
 
+        const guests = summarizeOrderGuests(tickets, booking.totalGuests);
         const reasonNote =
           dto.note?.trim() ||
           `[${operatorLabel}] Hoàn tất thủ tục Check-in sớm & bàn giao phòng cho khách (${earlyHuman} trước lịch hẹn)${roomBadge}${feeSummaryNote}.`;
@@ -1390,7 +1400,12 @@ export class EarlyCheckInLifecycleService {
             actorType: 'USER',
             oldStatus: fromStatus,
             newStatus: BookingStatus.CHECKED_IN,
-            note: reasonNote,
+            note: noteWithGuests(
+              reasonNote,
+              activeTickets.length > 0
+                ? describeArrivedGuests(guests)
+                : '',
+            ),
           }),
         );
 
@@ -1499,6 +1514,7 @@ export class EarlyCheckInLifecycleService {
             CheckInRoomIncidentStatus.REPORTED_AWAITING_MANAGER,
             CheckInRoomIncidentStatus.MANAGER_PAUSED_REMEDIATING,
             CheckInRoomIncidentStatus.COMPENSATED_SWAPPED_CHECKED_IN,
+            CheckInRoomIncidentStatus.REFUNDED_NO_ROOM,
           ]),
         },
       })

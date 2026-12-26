@@ -1,6 +1,7 @@
 import {
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -40,6 +41,8 @@ import {
 } from './entities/booking-benefit-ledger.entity';
 import {
   enumerateStayNights,
+  hasCampaignBenefitPeriodStarted,
+  hasCampaignEnded,
   toLocalHotelDate,
 } from './promotion-engine';
 import {
@@ -59,6 +62,7 @@ import {
   PostPaymentPaidServiceSupportLine,
   RentedRoomServiceCatalogMapEntry,
 } from './post-payment-paid-service-compensation.calculator';
+import { assignServedPortions, ServiceServedEvent } from './paid-service-served-portions';
 
 export const IN_STAY_BALANCE_COMPENSATION_SOURCE = 'IN_STAY_BALANCE_COMPENSATION';
 
@@ -189,8 +193,54 @@ export interface PostPaymentSupportCampaignPreview {
   }>;
 }
 
+/** Cột người thực hiện chỉ chứa mã người dùng; lượt chạy tự động của hệ thống để trống. */
+function resolveStaffActorId(actor?: { id: string; role: string }): string | null {
+  return actor && actor.role !== 'SYSTEM' ? actor.id : null;
+}
+
+interface PrebookedFulfillment {
+  snapshotId: string;
+  serviceRequestId: string | null;
+  servedAt: Date;
+}
+
+/** Phiếu do lễ tân tạo khi bấm "Sẵn sàng phục vụ" cho suất khách đã mua lúc đặt phòng. */
+function isPrebookedServiceRequest(sr: ServiceRequest): boolean {
+  return String(sr.note || '').startsWith('[Dịch vụ trả phí mua kèm lúc đặt phòng');
+}
+
+/** Phiếu sinh từ hóa đơn dịch vụ mua thêm trong kỳ ở (đã thanh toán VNPay). */
+function isInStayInvoiceRequest(sr: ServiceRequest): boolean {
+  return String(sr.note || '').startsWith('[Hóa đơn DV');
+}
+
+function isServedRequest(sr: ServiceRequest): boolean {
+  return (
+    sr.status === ServiceRequestStatus.COMPLETED || sr.status === ServiceRequestStatus.CONFIRMED
+  );
+}
+
+function resolveRequestServedAt(sr: ServiceRequest): Date {
+  return new Date(
+    sr.completedAt || sr.confirmedAt || sr.scheduledAt || sr.createdAt || Date.now(),
+  );
+}
+
+/** Số suất trong phiếu lấy từ quyền lợi có sẵn trên vé (miễn phí hoặc đã trả tiền lúc đặt phòng). */
+function countEntitledUnitsInRequest(sr: ServiceRequest, quantity: number): number {
+  const noted = /\[Sử dụng (\d+) .*?quyền lợi đã có trên vé\]/.exec(String(sr.note || ''));
+  if (noted) return Math.min(quantity, Number(noted[1]));
+  const unitPrice = Math.round(Number(sr.unitPrice || 0));
+  if (unitPrice <= 0) return quantity;
+  if (sr.originalPriceSnapshot === null || sr.originalPriceSnapshot === undefined) return 0;
+  const payable = Math.round(Number(sr.originalPriceSnapshot) / unitPrice);
+  return Math.max(0, quantity - payable);
+}
+
 @Injectable()
 export class InStayPromotionBalanceCompensationService {
+  private readonly logger = new Logger(InStayPromotionBalanceCompensationService.name);
+
   constructor(
     @InjectRepository(Booking)
     private readonly bookingRepo: Repository<Booking>,
@@ -332,6 +382,53 @@ export class InStayPromotionBalanceCompensationService {
   }
 
   /**
+   * Quét định kỳ: chương trình bật sẵn vừa tới ngày bắt đầu, hoặc khách vừa nhận phòng giữa đợt,
+   * thì tiền bù được cộng vào ví mà không cần ai bấm nút. Chạy lại nhiều lần không cộng trùng.
+   */
+  async compensateGuestsOfRunningCampaigns(now: Date = new Date()): Promise<{
+    evaluatedBookings: number;
+    totalCompensatedAmount: number;
+  }> {
+    const activeCampaigns = await this.campaignRepo.find({
+      where: { status: PromotionCampaignStatus.ACTIVE },
+    });
+    const hotelIds = [
+      ...new Set(
+        activeCampaigns
+          .filter(
+            (c) =>
+              c.existingBookingsEligible !== false &&
+              hasCampaignBenefitPeriodStarted(c, now) &&
+              !hasCampaignEnded(c, now),
+          )
+          .map((c) => String(c.hotelId)),
+      ),
+    ];
+    if (hotelIds.length === 0) return { evaluatedBookings: 0, totalCompensatedAmount: 0 };
+
+    const guests = await this.bookingRepo.find({
+      where: { hotelId: In(hotelIds), status: BookingStatus.CHECKED_IN },
+      select: { id: true },
+      order: { id: 'ASC' },
+    });
+    let totalCompensatedAmount = 0;
+    for (const { id } of guests) {
+      try {
+        const result = await this.compensateInStayBooking(String(id), {
+          id: 'SYSTEM_IN_STAY_SCAN',
+          role: 'SYSTEM',
+        });
+        totalCompensatedAmount += result.totalCompensatedAmount;
+      } catch (err) {
+        this.logger.error(
+          `Chưa cộng được tiền bù cho đơn #${id}, lượt quét sau thử lại: ${(err as Error).message}`,
+        );
+      }
+    }
+    return { evaluatedBookings: guests.length, totalCompensatedAmount };
+  }
+
+  /**
    * Ghi nhận cấp bù tiền hỗ trợ bổ sung vào số dư khách hàng (giữ nguyên 100% hóa đơn gốc đã thanh toán).
    * Hai luồng tính toán được tách riêng hoàn toàn:
    * - `compensateInStayRoomRentalCampaigns` -> gọi `calculatePostPaymentRoomNightCompensation`
@@ -455,10 +552,6 @@ export class InStayPromotionBalanceCompensationService {
         existingAccounts.map((a) => String(a.dedupeKey || '')).filter(Boolean),
       );
 
-      const bookingUsedByCampaign = this.buildInitialBookingUsedByCampaign(
-        confirmedQuotes,
-        priorGrantLedgers,
-      );
 
       const grantedAccounts: BookingBenefitAccount[] = [];
       const items: InStayCompensatedItemDetail[] = [];
@@ -478,7 +571,6 @@ export class InStayPromotionBalanceCompensationService {
           confirmedQuotes,
           priorGrantLedgers,
           alreadyGrantedDedupeKeys,
-          bookingUsedByCampaign,
           actor,
         });
         grantedAccounts.push(...roomRes.grantedAccounts);
@@ -500,7 +592,6 @@ export class InStayPromotionBalanceCompensationService {
           campaigns: paidServiceCampaigns,
           priorGrantLedgers,
           alreadyGrantedDedupeKeys,
-          bookingUsedByCampaign,
           actor,
         });
         grantedAccounts.push(...svcRes.grantedAccounts);
@@ -661,10 +752,6 @@ export class InStayPromotionBalanceCompensationService {
     const alreadyGrantedDedupeKeys = new Set(
       existingAccounts.map((a) => String(a.dedupeKey || '')).filter(Boolean),
     );
-    const bookingUsedByCampaign = this.buildInitialBookingUsedByCampaign(
-      confirmedQuotes,
-      priorGrantLedgers,
-    );
 
     const {
       checkoutDiscountByRoomTypeNight,
@@ -682,7 +769,6 @@ export class InStayPromotionBalanceCompensationService {
         bookingPaidAt,
         hasConfirmedCheckoutQuotes: confirmedQuotes.length > 0,
         stayNights,
-        totalGuests: Number(booking.totalGuests || 1),
         rentedUnits,
         checkoutCampaignsAppliedOnRoom,
         checkoutDiscountByRoomTypeNight,
@@ -690,7 +776,6 @@ export class InStayPromotionBalanceCompensationService {
         priorGrantedByRoomTypeNight,
         alreadyGrantedDedupeKeys,
         bookingId: String(booking.id),
-        bookingUsedByCampaign,
       });
       roomNightSupportLines.push(...calc.lines);
     }
@@ -725,7 +810,6 @@ export class InStayPromotionBalanceCompensationService {
           usedPaidServices,
           priorGrantedByUsageKey,
           alreadyGrantedDedupeKeys,
-          bookingUsedByCampaign,
         });
         paidServiceSupportLines.push(...calc.lines);
       }
@@ -933,28 +1017,6 @@ export class InStayPromotionBalanceCompensationService {
     }
   }
 
-  private buildInitialBookingUsedByCampaign(
-    confirmedQuotes: BookingPriceQuote[],
-    priorGrantLedgers: BookingBenefitLedger[],
-  ): Map<string, number> {
-    const map = new Map<string, number>();
-    for (const cq of confirmedQuotes) {
-      for (const ac of cq.appliedCampaigns || []) {
-        if (ac?.campaignId && Number(ac.discountAmount || 0) > 0) {
-          const cid = String(ac.campaignId);
-          map.set(cid, (map.get(cid) || 0) + Math.round(Number(ac.discountAmount)));
-        }
-      }
-    }
-    for (const gl of priorGrantLedgers) {
-      if (gl.campaignId && Number(gl.amountDelta || 0) > 0) {
-        const cid = String(gl.campaignId);
-        map.set(cid, (map.get(cid) || 0) + Math.round(Number(gl.amountDelta)));
-      }
-    }
-    return map;
-  }
-
   private buildRoomNightPriorDiscounts(
     confirmedQuotes: BookingPriceQuote[],
     priorGrantLedgers: BookingBenefitLedger[],
@@ -1061,6 +1123,15 @@ export class InStayPromotionBalanceCompensationService {
                 t.ticketStatus !== OrderTicketStatus.PAYMENT_PENDING,
             );
 
+      // Vé cũ chưa ghi tiền phòng thì lấy giá lúc đặt trên hoá đơn, không lấy giá phòng hiện tại
+      const bookedPriceByRoomType = new Map<string, number>();
+      if (effectiveTickets.some((t) => !(Number(t.roomGrossAmount) > 0))) {
+        const booked = await em.find(BookingRoom, { where: { bookingId: String(booking.id) } });
+        for (const br of booked || []) {
+          bookedPriceByRoomType.set(String(br.roomId), Number(br.pricePerNight || 0));
+        }
+      }
+
       const units: RentedRoomCompensationUnit[] = [];
       for (const t of effectiveTickets) {
         const room = await em
@@ -1070,7 +1141,12 @@ export class InStayPromotionBalanceCompensationService {
         const derivedNightly =
           gross > 0 && nightsCount > 0
             ? Math.round(gross / nightsCount)
-            : Math.max(0, Math.round(Number(room?.pricePerNight || 0)));
+            : Math.max(
+                0,
+                Math.round(
+                  bookedPriceByRoomType.get(String(t.roomTypeId)) || Number(room?.pricePerNight || 0),
+                ),
+              );
         units.push({
           unitKey: `ticket:${t.id}:room:${t.roomTypeId}`,
           ticketId: String(t.id),
@@ -1294,7 +1370,6 @@ export class InStayPromotionBalanceCompensationService {
     confirmedQuotes: BookingPriceQuote[];
     priorGrantLedgers: BookingBenefitLedger[];
     alreadyGrantedDedupeKeys: Set<string>;
-    bookingUsedByCampaign: Map<string, number>;
     actor?: { id: string; role: string };
   }): Promise<{
     grantedAccounts: BookingBenefitAccount[];
@@ -1310,7 +1385,6 @@ export class InStayPromotionBalanceCompensationService {
       confirmedQuotes,
       priorGrantLedgers,
       alreadyGrantedDedupeKeys,
-      bookingUsedByCampaign,
       actor,
     } = params;
 
@@ -1336,7 +1410,6 @@ export class InStayPromotionBalanceCompensationService {
         bookingPaidAt,
         hasConfirmedCheckoutQuotes: confirmedQuotes.length > 0,
         stayNights,
-        totalGuests: Number(booking.totalGuests || 1),
         rentedUnits,
         checkoutCampaignsAppliedOnRoom,
         checkoutDiscountByRoomTypeNight,
@@ -1344,7 +1417,6 @@ export class InStayPromotionBalanceCompensationService {
         priorGrantedByRoomTypeNight,
         alreadyGrantedDedupeKeys,
         bookingId: String(booking.id),
-        bookingUsedByCampaign,
       });
 
       for (const line of calc.lines) {
@@ -1379,7 +1451,7 @@ export class InStayPromotionBalanceCompensationService {
             customerAcceptedCredit: true,
             expiresAt: null,
             dedupeKey,
-            approvedBy: actor?.id || camp.approvedBy || null,
+            approvedBy: resolveStaffActorId(actor) || camp.approvedBy || null,
             approvedAt: new Date(),
             note: noteText.slice(0, 250),
             version: 1,
@@ -1398,7 +1470,7 @@ export class InStayPromotionBalanceCompensationService {
             balanceAfter: line.supplementarySupportAmount,
             quotaDelta: 0,
             quotaAfter: 0,
-            performedBy: actor?.id || null,
+            performedBy: resolveStaffActorId(actor),
             idempotencyKey: `grant:${dedupeKey}`,
             reason: `Hỗ trợ bù tiền phòng mỗi đêm ${line.roomTypeName} (+${line.supplementarySupportAmount.toLocaleString('vi-VN')}đ cho ${line.overlappingNightsCount} đêm trùng đợt ${camp.code})`,
             metadata: {
@@ -1461,7 +1533,6 @@ export class InStayPromotionBalanceCompensationService {
     campaigns: PromotionCampaign[];
     priorGrantLedgers: BookingBenefitLedger[];
     alreadyGrantedDedupeKeys: Set<string>;
-    bookingUsedByCampaign: Map<string, number>;
     actor?: { id: string; role: string };
   }): Promise<{
     grantedAccounts: BookingBenefitAccount[];
@@ -1477,7 +1548,6 @@ export class InStayPromotionBalanceCompensationService {
       campaigns,
       priorGrantLedgers,
       alreadyGrantedDedupeKeys,
-      bookingUsedByCampaign,
       actor,
     } = params;
 
@@ -1520,7 +1590,6 @@ export class InStayPromotionBalanceCompensationService {
         usedPaidServices,
         priorGrantedByUsageKey,
         alreadyGrantedDedupeKeys,
-        bookingUsedByCampaign,
       });
 
       for (const line of calc.lines) {
@@ -1531,7 +1600,7 @@ export class InStayPromotionBalanceCompensationService {
         if (existingAcc) continue;
 
         const roomTag = line.roomTypeName ? ` thuộc phòng ${line.roomTypeName}` : '';
-        const noteText = `Bù ưu đãi dịch vụ trả phí "${line.serviceName}" (${line.paidQuantity} suất trả phí${roomTag}) từ CT "${camp.name}" (${camp.code}) — giữ nguyên hóa đơn gốc, cộng vào số dư khách hàng`;
+        const noteText = `Bù ưu đãi dịch vụ trả phí "${line.serviceName}" (${line.paidQuantity} suất đã trả tiền, chưa dùng${roomTag}) từ CT "${camp.name}" (${camp.code}) — giữ nguyên hóa đơn gốc, cộng vào số dư khách hàng`;
 
         const savedAcc = await em.save(
           BookingBenefitAccount,
@@ -1555,7 +1624,7 @@ export class InStayPromotionBalanceCompensationService {
             customerAcceptedCredit: true,
             expiresAt: null,
             dedupeKey,
-            approvedBy: actor?.id || camp.approvedBy || null,
+            approvedBy: resolveStaffActorId(actor) || camp.approvedBy || null,
             approvedAt: new Date(),
             note: noteText.slice(0, 250),
             version: 1,
@@ -1574,7 +1643,7 @@ export class InStayPromotionBalanceCompensationService {
             balanceAfter: line.supplementarySupportAmount,
             quotaDelta: 0,
             quotaAfter: 0,
-            performedBy: actor?.id || null,
+            performedBy: resolveStaffActorId(actor),
             idempotencyKey: `grant:${dedupeKey}`,
             reason: `Hỗ trợ bù dịch vụ trả phí "${line.serviceName}" (+${line.supplementarySupportAmount.toLocaleString('vi-VN')}đ từ CT ${camp.code})`,
             metadata: {
@@ -1585,6 +1654,7 @@ export class InStayPromotionBalanceCompensationService {
               serviceId: line.serviceId,
               serviceName: line.serviceName,
               paidQuantity: line.paidQuantity,
+              servedBeforeCampaignQuantity: line.servedBeforeCampaignQuantity,
               paidGrossAmount: line.paidGrossAmount,
             },
           }),
@@ -1629,6 +1699,9 @@ export class InStayPromotionBalanceCompensationService {
   }): Promise<PaidServiceUsageRecordForCompensation[]> {
     const { em, booking, bookingPaidAt, activeTickets, rentedUnits } = params;
     const candidates: PaidServiceUsageRecordForCompensation[] = [];
+    const freeUnitsByServiceId = new Map<string, number>();
+    const addFreeUnits = (serviceId: string, units: number) =>
+      freeUnitsByServiceId.set(serviceId, (freeUnitsByServiceId.get(serviceId) || 0) + units);
     const primaryRoomTypeId = rentedUnits[0]?.roomTypeId || null;
     const primaryRoomTypeName = rentedUnits[0]?.roomTypeName || null;
     const queryBookingId = /^\d+$/.test(String(booking.id))
@@ -1641,6 +1714,7 @@ export class InStayPromotionBalanceCompensationService {
       hasTicketServiceRecords = true;
       for (const svcItem of ticket.servicesJson) {
         const includedUnits = Math.max(0, Math.floor(Number(svcItem.includedUnits || 0)));
+        addFreeUnits(String(svcItem.serviceId), includedUnits);
         const rawPaidUnits = Math.max(0, Math.floor(Number(svcItem.paidExtraUnits || 0)));
         const unitPrice = Math.max(0, Math.round(Number(svcItem.unitPrice || 0)));
         const alreadyDisc = Math.max(0, Math.round(Number(svcItem.discountAmount || 0)));
@@ -1692,25 +1766,24 @@ export class InStayPromotionBalanceCompensationService {
       }
     }
 
-    if (!hasTicketServiceRecords) {
-      let snapshots: BookingServiceSnapshot[] = [];
-      try {
-        if (typeof em.getRepository === 'function') {
-          const snapRepo = em.getRepository(BookingServiceSnapshot);
-          if (snapRepo && typeof snapRepo.find === 'function') {
-            snapshots =
-              (await snapRepo.find({
-                where: { bookingId: queryBookingId },
-              })) || [];
-          }
-        }
-      } catch {
-        snapshots = [];
+    let snapshots: BookingServiceSnapshot[] = [];
+    if (typeof em.getRepository === 'function') {
+      const snapRepo = em.getRepository(BookingServiceSnapshot);
+      if (snapRepo && typeof snapRepo.find === 'function') {
+        snapshots = (await snapRepo.find({ where: { bookingId: queryBookingId } })) || [];
       }
+    }
 
+    if (!hasTicketServiceRecords) {
       for (const snap of snapshots) {
         if (snap.status && snap.status !== 'ACTIVE') continue;
-        if (Boolean(snap.isComplimentary)) continue;
+        if (Boolean(snap.isComplimentary)) {
+          addFreeUnits(
+            String(snap.serviceId),
+            Math.max(0, Math.floor(Number(snap.quotaIncluded || 0))),
+          );
+          continue;
+        }
 
         const rawQty = Math.max(0, Math.floor(Number(snap.quantity || 0)));
         const unitPrice = Math.max(
@@ -1731,6 +1804,7 @@ export class InStayPromotionBalanceCompensationService {
         const recordedFreeQuota = Math.max(0, Math.floor(Number(snap.quotaIncluded || 0)));
         const derivedFreeFromTotal = Math.max(0, rawQty - paidQty);
         const includedFreeUnits = Math.max(recordedFreeQuota, derivedFreeFromTotal);
+        addFreeUnits(String(snap.serviceId), includedFreeUnits);
 
         if (paidQty <= 0 || unitPrice <= 0 || gross <= 0) continue;
 
@@ -1769,16 +1843,22 @@ export class InStayPromotionBalanceCompensationService {
       }
     }
 
-    let serviceReqs: ServiceRequest[] = [];
-    try {
-      serviceReqs =
-        (await em.find(ServiceRequest, {
-          where: { bookingId: queryBookingId },
-          order: { id: 'ASC' },
-        })) || [];
-    } catch {
-      serviceReqs = [];
-    }
+    const serviceReqs =
+      (await em.find(ServiceRequest, {
+        where: { bookingId: queryBookingId },
+        order: { id: 'ASC' },
+      })) || [];
+
+    // Suất mua kèm lúc đặt phòng: đánh dấu suất nào đã phục vụ, phục vụ lúc nào
+    const fulfillments = await this.loadPrebookedFulfillments(em, String(booking.id));
+    assignServedPortions(
+      candidates,
+      freeUnitsByServiceId,
+      this.buildServedEvents(candidates, snapshots, serviceReqs, fulfillments),
+    );
+    const prebookedRequestIds = new Set(
+      fulfillments.map((f) => f.serviceRequestId).filter(Boolean),
+    );
 
     const validInStayStatuses = new Set<string>([
       ServiceRequestStatus.PENDING,
@@ -1791,6 +1871,8 @@ export class InStayPromotionBalanceCompensationService {
 
     for (const sr of serviceReqs) {
       if (!validInStayStatuses.has(String(sr.status))) continue;
+      // Phiếu phục vụ của suất đã mua lúc đặt phòng không phải một lần mua mới: đã tính ở trên
+      if (prebookedRequestIds.has(String(sr.id)) || isPrebookedServiceRequest(sr)) continue;
       const qty = Math.max(1, Math.floor(Number(sr.quantity || 1)));
       const netPrice = Math.max(0, Math.round(Number(sr.totalPrice || 0)));
       const unitPrice = Math.max(0, Math.round(Number(sr.unitPrice || 0)));
@@ -1844,10 +1926,96 @@ export class InStayPromotionBalanceCompensationService {
         alreadyAppliedCampaignId: sr.appliedCampaignId
           ? String(sr.appliedCampaignId)
           : null,
+        servedPaidPortions: isServedRequest(sr)
+          ? [{ servedAt: resolveRequestServedAt(sr), quantity: derivedPaidQty }]
+          : [],
       });
     }
 
     return candidates;
+  }
+
+  /** Các lần lễ tân đã xác nhận phục vụ suất mua kèm lúc đặt phòng. */
+  private async loadPrebookedFulfillments(
+    em: EntityManager,
+    bookingId: string,
+  ): Promise<PrebookedFulfillment[]> {
+    if (typeof em.query !== 'function') return [];
+    let rows: Array<{
+      snapshotId: string | number;
+      serviceRequestId: string | number | null;
+      confirmedAt: Date | string;
+    }>;
+    try {
+      rows = await em.query(
+        `SELECT snapshot_id AS snapshotId, service_request_id AS serviceRequestId,
+                confirmed_at AS confirmedAt
+         FROM prebooked_bundled_service_fulfillments
+         WHERE booking_id = ? AND fulfillment_status = 'READY_TO_SERVE'`,
+        [bookingId],
+      );
+    } catch (err) {
+      // Bảng chỉ được tạo khi lễ tân xác nhận lần đầu; lỗi khác phải dừng để không cộng nhầm tiền
+      if ((err as { code?: string })?.code === 'ER_NO_SUCH_TABLE') return [];
+      throw err;
+    }
+    return (Array.isArray(rows) ? rows : [])
+      .filter((r) => r?.snapshotId && r?.confirmedAt)
+      .map((r) => ({
+        snapshotId: String(r.snapshotId),
+        serviceRequestId: r.serviceRequestId ? String(r.serviceRequestId) : null,
+        servedAt: new Date(r.confirmedAt),
+      }));
+  }
+
+  private buildServedEvents(
+    prepaidLines: PaidServiceUsageRecordForCompensation[],
+    snapshots: BookingServiceSnapshot[],
+    serviceReqs: ServiceRequest[],
+    fulfillments: PrebookedFulfillment[],
+  ): ServiceServedEvent[] {
+    const events: ServiceServedEvent[] = [];
+    const linkedRequestIds = new Set<string>();
+
+    for (const fulfillment of fulfillments) {
+      if (fulfillment.serviceRequestId) linkedRequestIds.add(fulfillment.serviceRequestId);
+      const snapshot = snapshots.find((s) => String(s.id) === fulfillment.snapshotId);
+      if (!snapshot) continue;
+      const serviceId = String(snapshot.serviceId);
+      const sameService = prepaidLines.filter((line) => line.serviceId === serviceId);
+      const ownLines = sameService.filter(
+        (line) =>
+          line.usageKey === `snap_svc:${snapshot.id}:svc:${snapshot.serviceId}` ||
+          // Đơn nhiều hạng phòng đặt tên dòng là "Dịch vụ (Hạng phòng)"
+          (line.roomTypeName && snapshot.serviceName.endsWith(`(${line.roomTypeName})`)),
+      );
+      events.push({
+        serviceId,
+        servedAt: fulfillment.servedAt,
+        quantity: Math.max(0, Math.floor(Number(snapshot.quantity || 0))),
+        consumes: 'PAID_ONLY',
+        usageKeys: (ownLines.length > 0 ? ownLines : sameService).map((line) => line.usageKey),
+      });
+    }
+
+    for (const sr of serviceReqs) {
+      if (!isServedRequest(sr) || linkedRequestIds.has(String(sr.id))) continue;
+      const quantity = Math.max(1, Math.floor(Number(sr.quantity || 1)));
+      const base = { serviceId: String(sr.serviceId), servedAt: resolveRequestServedAt(sr) };
+      if (isPrebookedServiceRequest(sr)) {
+        events.push({ ...base, quantity, consumes: 'PAID_ONLY' });
+        continue;
+      }
+      const entitledUnits = countEntitledUnitsInRequest(sr, quantity);
+      if (entitledUnits > 0) {
+        events.push({
+          ...base,
+          quantity: entitledUnits,
+          consumes: isInStayInvoiceRequest(sr) ? 'FREE_ONLY' : 'FREE_THEN_PAID',
+        });
+      }
+    }
+    return events;
   }
 
   async getCustomerPromotionBalance(

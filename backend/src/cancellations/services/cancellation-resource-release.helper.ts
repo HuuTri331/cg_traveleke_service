@@ -18,6 +18,7 @@ import {
 import {
   RoomUnit,
   RoomUnitHousekeepingState,
+  RoomUnitOperationalStatus,
 } from '../../room-units/entities/room-unit.entity';
 import { BookingServiceSnapshot } from '../../services/entities/booking-service-snapshot.entity';
 import {
@@ -30,6 +31,14 @@ import {
   VoucherCode,
   VoucherReservation,
 } from '../../vouchers/entities/voucher-code.entity';
+import {
+  BenefitAccountStatus,
+  BookingBenefitAccount,
+} from '../../promotions/entities/booking-benefit-account.entity';
+import {
+  BenefitLedgerEntryType,
+  BookingBenefitLedger,
+} from '../../promotions/entities/booking-benefit-ledger.entity';
 import { InventoryService } from '../../inventory/inventory.service';
 
 export async function assertNoActiveBookingAmendment(
@@ -148,6 +157,8 @@ export async function releaseBookingHoldAndPhysicalUnitsSafe(
         const units = await unitRepo.find({ where: { id: In(unitIds) } });
         for (const u of units || []) {
           if (u.roomTypeId) affectedRoomTypeIds.add(String(u.roomTypeId));
+          // Phòng đang khóa vì sự cố / bảo trì thì giữ nguyên cho tới khi quản lý mở lại
+          if (u.operationalStatus === RoomUnitOperationalStatus.OUT_OF_ORDER) continue;
           if (u.housekeepingState !== RoomUnitHousekeepingState.READY) {
             u.housekeepingState = RoomUnitHousekeepingState.READY;
             u.cleaningStartedAt = null;
@@ -399,4 +410,109 @@ export async function restoreInvoiceServicesAndQuotesSafe(
       }
     }
   } catch {}
+}
+
+/**
+ * Thu hồi quyền lợi chưa dùng (BookingBenefitAccount). Truyền `ticketIds` để chỉ thu hồi phần đã cấp riêng cho các vé bị hủy.
+ */
+export async function revokeBookingBenefitAccounts(
+  manager: EntityManager,
+  booking: Booking,
+  actorId: string,
+  ticketIds?: string[],
+): Promise<void> {
+  const accRepo = manager.getRepository(BookingBenefitAccount);
+  const ledgerRepo = manager.getRepository(BookingBenefitLedger);
+  const campRepo = manager.getRepository(PromotionCampaign);
+
+  if (accRepo && typeof accRepo.find === 'function') {
+    const openAccounts = await accRepo.find({
+      where: { bookingId: String(booking.id) },
+      lock: { mode: 'pessimistic_write' },
+    });
+    for (const acc of openAccounts) {
+      if (ticketIds && !ticketIds.some((id) => String(acc.dedupeKey || '').includes(`:ticket:${id}:`))) {
+        continue;
+      }
+      if (
+        ![
+          BenefitAccountStatus.APPROVED,
+          BenefitAccountStatus.PENDING_REVIEW,
+        ].includes(acc.status)
+      ) {
+        continue;
+      }
+      const revokeAmt = Math.max(
+        0,
+        Math.round(Number(acc.availableAmount || 0)),
+      );
+      const revokeQuota = Math.max(
+        0,
+        Math.round(Number(acc.availableQuota || 0)),
+      );
+      const revKey = `revoke:cancel_booking:${booking.id}:acc:${acc.id}`;
+
+      acc.reversedAmount = Number(acc.reversedAmount || 0) + revokeAmt;
+      acc.availableAmount = 0;
+      acc.availableQuota = 0;
+      acc.status = BenefitAccountStatus.CANCELLED;
+      acc.version = Number(acc.version || 1) + 1;
+      await accRepo.save(acc);
+
+      if (
+        (revokeAmt > 0 || revokeQuota > 0) &&
+        ledgerRepo &&
+        typeof ledgerRepo.save === 'function'
+      ) {
+        const existingRev =
+          typeof ledgerRepo.findOne === 'function'
+            ? await ledgerRepo.findOne({
+                where: { idempotencyKey: revKey },
+              })
+            : null;
+        if (!existingRev) {
+          await ledgerRepo.save(
+            ledgerRepo.create({
+              accountId: acc.id,
+              bookingId: String(booking.id),
+              hotelId: String(acc.hotelId || booking.hotelId),
+              campaignId: acc.campaignId,
+              entryType: BenefitLedgerEntryType.BENEFIT_REVOCATION,
+              amountDelta: -revokeAmt,
+              balanceAfter: 0,
+              quotaDelta: -revokeQuota,
+              quotaAfter: 0,
+              performedBy: String(actorId),
+              idempotencyKey: revKey,
+              reason: `Thu hồi quyền lợi chưa sử dụng do hủy đơn đặt phòng #${booking.bookingCode || booking.id}`,
+            }),
+          );
+        }
+      }
+
+      if (
+        acc.campaignId &&
+        revokeAmt > 0 &&
+        campRepo &&
+        typeof campRepo.findOne === 'function'
+      ) {
+        const lockedCamp = await campRepo.findOne({
+          where: { id: acc.campaignId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (lockedCamp) {
+          if (Number(lockedCamp.budgetReserved || 0) >= revokeAmt) {
+            lockedCamp.budgetReserved = Math.max(
+              0,
+              Number(lockedCamp.budgetReserved || 0) - revokeAmt,
+            );
+          } else {
+            lockedCamp.budgetReversed =
+              Number(lockedCamp.budgetReversed || 0) + revokeAmt;
+          }
+          await campRepo.save(lockedCamp);
+        }
+      }
+    }
+  }
 }

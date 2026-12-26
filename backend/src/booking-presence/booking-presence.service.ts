@@ -10,6 +10,15 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
 import { assertCommittedEntitlement, assertBookingOperator } from '../bookings/services/booking-operation-policy';
+import {
+  assertNoWaitingExtraGuests,
+  findOrderTickets,
+  GuestCountTicket,
+  describeArrivedGuests,
+  noteWithGuests,
+  recordArrivedGuests,
+  summarizeOrderGuests,
+} from '../bookings/services/stay-guest-count';
 import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
 import { BookingRoom } from '../bookings/entities/booking-room.entity';
 import { Room } from '../rooms/entities/room.entity';
@@ -34,6 +43,7 @@ import {
   BookingBenefitLedger,
 } from '../promotions/entities/booking-benefit-ledger.entity';
 import { BenefitKind } from '../promotions/entities/promotion-campaign.entity';
+import { findOnlinePaidSlipIds } from '../promotions/online-paid-service-slips';
 import { computeServiceReceivableProjection } from '../promotions/service-receivable-projection';
 import { ServiceRequest, ServiceRequestStatus } from '../services/entities/service-request.entity';
 import { GuestWorkTask, WorkTaskPriority, WorkTaskStatus, WorkTaskType } from '../guest-work/entities/guest-work-task.entity';
@@ -288,6 +298,16 @@ export class BookingPresenceService {
           }
         }
 
+        // Ghi số khách thực tế đến ở từng phòng (có thể ít hơn số khách trên hóa đơn)
+        const orderTickets = await findOrderTickets(manager, booking.id);
+        const arrivingTickets = orderTickets.filter(
+          (tk) =>
+            tk.ticketStatus !== OrderTicketStatus.CANCELLED &&
+            tk.ticketStatus !== OrderTicketStatus.CHECKED_OUT &&
+            tk.ticketStatus !== OrderTicketStatus.CHECKED_IN,
+        );
+        await recordArrivedGuests(manager, booking, orderTickets, arrivingTickets, dto);
+
         const actingPrefix = '';
 
         const fromStatus = booking.status;
@@ -317,27 +337,18 @@ export class BookingPresenceService {
         const savedBooking = await bookingRepo.save(booking);
 
         // Đồng bộ trạng thái các mã vé con VE001..VE00N sang CHECKED_IN khi toàn bộ buồng của đơn đã sẵn sàng
-        if (typeof manager.getRepository === 'function') {
-          try {
-            const ticketRepo = manager.getRepository(BookingOrderTicket);
-            if (ticketRepo && typeof ticketRepo.find === 'function' && typeof ticketRepo.save === 'function') {
-              const orderTickets = await ticketRepo.find({ where: { bookingId: String(booking.id) } });
-              for (const tk of orderTickets) {
-                if (
-                  tk.ticketStatus !== OrderTicketStatus.CANCELLED &&
-                  tk.ticketStatus !== OrderTicketStatus.CHECKED_OUT &&
-                  tk.ticketStatus !== OrderTicketStatus.CHECKED_IN
-                ) {
-                  tk.ticketStatus = OrderTicketStatus.CHECKED_IN;
-                  tk.checkedInAt = now;
-                  tk.checkedInBy = actorUserId;
-                  tk.version = Number(tk.version || 1) + 1;
-                  await ticketRepo.save(tk);
-                }
-              }
-            }
-          } catch {}
+        for (const tk of arrivingTickets) {
+          tk.ticketStatus = OrderTicketStatus.CHECKED_IN;
+          tk.checkedInAt = now;
+          tk.checkedInBy = actorUserId;
+          tk.version = Number(tk.version || 1) + 1;
+          await manager.getRepository(BookingOrderTicket).save(tk);
         }
+        const arrivedGuests = summarizeOrderGuests(orderTickets, booking.totalGuests);
+        const arrivedNote =
+          arrivingTickets.length > 0
+            ? describeArrivedGuests(arrivedGuests)
+            : '';
 
         // Đồng bộ lại số lượng phòng trống thực tế (available_rooms) của loại phòng tại khách sạn khi khách đã nhận phòng
         const syncedRoomIds = await this.syncPhysicalRoomAvailability(manager, booking.id);
@@ -369,15 +380,17 @@ export class BookingPresenceService {
           actorType: 'USER',
           oldStatus: fromStatus,
           newStatus: BookingStatus.CHECKED_IN,
-          note:
+          note: noteWithGuests(
             dto.note ||
-            (isFromNoShow
-              ? 'Khôi phục nhận phòng muộn sau khi khách bị đánh dấu No-Show'
-              : 'Xác nhận khách nhận phòng thực tế tại quầy lễ tân'),
+              (isFromNoShow
+                ? 'Khôi phục nhận phòng muộn sau khi khách bị đánh dấu No-Show'
+                : 'Xác nhận khách nhận phòng thực tế tại quầy lễ tân'),
+            arrivedNote,
+          ),
         });
         await logRepo.save(statusLog);
 
-        // P1-12: Tự động liên kết / hoàn tất checklist GuestWorkTask CHECK_IN gắn với sự kiện nhận phòng để chấm KPI M3 đúng actor
+        // P1-12: Tự động liên kết / hoàn tất checklist GuestWorkTask CHECK_IN gắn với sự kiện nhận phòng
         await this.ensurePresenceChecklistTask(
           manager,
           booking,
@@ -495,6 +508,7 @@ export class BookingPresenceService {
           throw new ConflictException('Đơn đặt phòng chưa được làm thủ tục nhận phòng thực tế, không thể xác nhận trả phòng.');
         }
         await assertBookingOperator(manager, booking, { id: actorUserId, role: actorRole }, 'CHECK_OUT');
+        await assertNoWaitingExtraGuests(manager, booking.id);
 
         // Lỗi 23 & Kịch bản LIFE-01: Trước khi đóng kỳ lưu trú (COMPLETED), kiểm tra các phiếu dịch vụ đang mở/chưa hoàn tất,
         // các khoản hoàn tiền giảm giá phòng chưa lập phương án xử lý, giữ nguyên các khoản REFUND_PENDING với owner & SLA,
@@ -552,8 +566,11 @@ export class BookingPresenceService {
               const hasVerifiedPaymentReceipt = Boolean(
                 dto.servicePaymentReceiptRef && dto.servicePaymentReceiptRef.trim().length >= 3,
               );
+              const onlinePaidSlipIds = await findOnlinePaidSlipIds(manager, [booking.id]);
               for (const sr of completedServices) {
-                const proj = computeServiceReceivableProjection(sr, bookingLedgers);
+                const proj = computeServiceReceivableProjection(sr, bookingLedgers, {
+                  paidOnline: onlinePaidSlipIds.has(String(sr.id)),
+                });
                 const remainingPayable = proj.remainingPayable;
                 // P0-06: Không coi acknowledgeServiceReceivables=true là đã tất toán (SETTLED_AT_CHECKOUT);
                 // chỉ SETTLED_AT_CHECKOUT khi có chứng từ biên lai thu tiền hợp lệ (servicePaymentReceiptRef).
@@ -727,25 +744,20 @@ export class BookingPresenceService {
         }
 
         // Đồng bộ các mã vé VE001..VE00N của hóa đơn sang CHECKED_OUT và thu thập đầy đủ phòng vật lý cần dọn 50 phút
-        if (typeof manager.getRepository === 'function') {
-          try {
-            const ticketRepo = manager.getRepository(BookingOrderTicket);
-            if (ticketRepo && typeof ticketRepo.find === 'function' && typeof ticketRepo.save === 'function') {
-              const orderTickets = await ticketRepo.find({ where: { bookingId: String(booking.id) } });
-              for (const tk of orderTickets) {
-                if (tk.allocatedUnitId) {
-                  vacatedUnitIdSet.add(String(tk.allocatedUnitId));
-                }
-                if (tk.ticketStatus !== OrderTicketStatus.CANCELLED && tk.ticketStatus !== OrderTicketStatus.CHECKED_OUT) {
-                  tk.ticketStatus = OrderTicketStatus.CHECKED_OUT;
-                  tk.checkedOutAt = now;
-                  tk.checkedOutBy = actorUserId;
-                  tk.version = Number(tk.version || 1) + 1;
-                  await ticketRepo.save(tk);
-                }
-              }
-            }
-          } catch {}
+        // Khách của phòng nào rời đi hết theo phòng đó: vé rời CHECKED_IN là hết được tính đang lưu trú
+        const orderTickets = await findOrderTickets(manager, booking.id);
+        const departingGuests = summarizeOrderGuests(orderTickets, booking.totalGuests).inHouseGuestCount;
+        for (const tk of orderTickets) {
+          if (tk.allocatedUnitId) {
+            vacatedUnitIdSet.add(String(tk.allocatedUnitId));
+          }
+          if (tk.ticketStatus !== OrderTicketStatus.CANCELLED && tk.ticketStatus !== OrderTicketStatus.CHECKED_OUT) {
+            tk.ticketStatus = OrderTicketStatus.CHECKED_OUT;
+            tk.checkedOutAt = now;
+            tk.checkedOutBy = actorUserId;
+            tk.version = Number(tk.version || 1) + 1;
+            await manager.getRepository(BookingOrderTicket).save(tk);
+          }
         }
 
         const vacatedUnitIds = [...vacatedUnitIdSet];
@@ -800,11 +812,14 @@ export class BookingPresenceService {
           actorType: 'USER',
           oldStatus: fromStatus,
           newStatus: BookingStatus.COMPLETED,
-          note: dto.note || 'Xác nhận khách trả phòng thành công',
+          note: noteWithGuests(
+            dto.note || 'Xác nhận khách trả phòng thành công',
+            orderTickets.length > 0 ? `${departingGuests} khách rời đi` : '',
+          ),
         });
         await logRepo.save(statusLog);
 
-        // P1-12: Tự động liên kết / hoàn tất checklist GuestWorkTask CHECK_OUT gắn với sự kiện trả phòng để chấm KPI M3 đúng actor
+        // P1-12: Tự động liên kết / hoàn tất checklist GuestWorkTask CHECK_OUT gắn với sự kiện trả phòng
         await this.ensurePresenceChecklistTask(
           manager,
           booking,
@@ -1581,6 +1596,46 @@ export class BookingPresenceService {
       // Fallback sang counts cơ bản nếu môi trường test không hỗ trợ raw query
     }
 
+    // Phòng và khách đang ở tính theo từng vé: phòng nào trả rồi thì trừ cả phòng lẫn khách của phòng đó
+    let inHouseGuests = 0;
+    const inHouseRows = await this.dataSource.query(
+      `SELECT b.id AS bookingId, b.total_guests AS totalGuests,
+              b.requested_room_count AS roomCount, t.id AS id,
+              t.ticket_status AS ticketStatus, t.adults_count AS adultsCount,
+              t.children_count AS childrenCount, t.checked_in_at AS checkedInAt,
+              t.checked_in_guest_count AS checkedInGuestCount
+       FROM bookings b
+       LEFT JOIN booking_order_tickets t ON t.booking_id = b.id
+       WHERE b.hotel_id = ? AND b.status = 'CHECKED_IN'
+       ORDER BY b.id ASC, t.ticket_index ASC`,
+      [hotelId],
+    );
+    const inHouseOrders = new Map<
+      string,
+      { totalGuests: number; roomCount: number; tickets: GuestCountTicket[] }
+    >();
+    for (const row of Array.isArray(inHouseRows) ? inHouseRows : []) {
+      const key = String(row.bookingId);
+      if (!inHouseOrders.has(key)) {
+        inHouseOrders.set(key, {
+          totalGuests: Number(row.totalGuests || 0),
+          roomCount: Number(row.roomCount || 0),
+          tickets: [],
+        });
+      }
+      if (row.id != null) inHouseOrders.get(key)!.tickets.push(row);
+    }
+    if (inHouseOrders.size > 0) inHouseRooms = 0;
+    for (const { tickets, totalGuests, roomCount } of inHouseOrders.values()) {
+      const hasTickets = tickets.length > 0;
+      inHouseGuests += hasTickets
+        ? summarizeOrderGuests(tickets, totalGuests).inHouseGuestCount
+        : totalGuests;
+      inHouseRooms += hasTickets
+        ? tickets.filter((t) => t.ticketStatus === OrderTicketStatus.CHECKED_IN).length
+        : roomCount;
+    }
+
     const sellableRooms = Math.max(0, totalRooms - reservedOrCommittedRooms);
 
     return {
@@ -1594,6 +1649,7 @@ export class BookingPresenceService {
           inHouseCount,
           totalRooms,
           inHouseRooms,
+          inHouseGuests,
           noShowCommittedRooms,
           reservedOrCommittedRooms,
           sellableRooms,

@@ -22,6 +22,11 @@ import {
   assertBookingOperator,
   assertCommittedEntitlement,
 } from '../bookings/services/booking-operation-policy';
+import { recordArrivedGuests } from '../bookings/services/stay-guest-count';
+import {
+  BookingCancellationRequest,
+  CancellationRequestStatus,
+} from '../cancellations/entities/booking-cancellation-request.entity';
 import { HotelStaff } from '../hotel-staff/entities/hotel-staff.entity';
 import {
   HousekeepingTask,
@@ -78,8 +83,9 @@ export interface ManagerHoldIncidentInput {
 
 export interface CompensateSwapSameTierCheckInInput {
   substituteUnitId: string;
-  allowEquivalentTierIfSameFull?: boolean;
   managerRemediationNote?: string;
+  /** Số khách thực tế vào phòng được đổi; bỏ trống = đủ như số đã đặt */
+  arrivedGuestCount?: number;
   note?: string;
   commandId?: string;
 }
@@ -96,17 +102,21 @@ export interface SubstituteRoomCandidateDto {
   roomTypeId: string;
   roomTypeName: string;
   pricePerNight: number;
-  isExactSameTier: boolean;
-  isEquivalentTier: boolean;
-  compensationPriceDeltaVnd: number;
   housekeepingState: string;
+}
+
+/** Phòng cùng hạng không có khách nhưng còn đang dọn: khách có thể chọn chờ thay vì nhận lại tiền. */
+export interface CleaningSameTypeRoomDto {
+  roomNumber: string;
+  expectedReadyAt: string | null;
 }
 
 /**
  * DỊCH VỤ ĐỘC LẬP XỬ LÝ SỰ CỐ PHÒNG KHI KHÁCH ĐẾN CHECK-IN:
  * 1. Nhân viên báo cáo sự cố phòng cho Quản lý (`reportRoomIncidentToManager`) -> Khóa phòng lỗi OUT_OF_ORDER & tạm hoãn check-in phòng lỗi.
  * 2. Quản lý xác nhận tạm hoãn check-in phòng lỗi & chỉ đạo xử lý triệt để (`managerSuspendAndDirectThoroughRemediation`).
- * 3. Bù trừ đổi sang 1 phòng khác hạng tương tự (0đ phụ thu) và thực hiện Check-in phòng mới cho khách (`compensateSwapSameTierRoomAndCheckIn`).
+ * 3. Đổi sang 1 phòng khác đúng cùng hạng (0đ phụ thu) và thực hiện Check-in phòng mới cho khách (`compensateSwapSameTierRoomAndCheckIn`).
+ *    Không còn phòng cùng hạng nào trống thì hoàn tiền cho khách (`RoomIncidentRefundService`).
  * 4. Quản lý nghiệm thu mở lại phòng lỗi cũ sau khi đã xử lý triệt để (`resolveDefectiveRoomAfterThoroughFix`).
  */
 @Injectable()
@@ -220,7 +230,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
   }
 
   /**
-   * Đọc danh sách sự cố phòng của 1 đơn đặt phòng & gợi ý các phòng trống sẵn sàng cùng hạng / hạng tương đương để bù trừ đổi cho khách
+   * Đọc danh sách sự cố phòng của 1 đơn đặt phòng & gợi ý các phòng trống sẵn sàng đúng cùng hạng để đổi cho khách
    * (GET /booking-presence/:bookingId/room-incidents)
    */
   async getBookingIncidentsAndSubstituteCandidates(
@@ -280,6 +290,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
       .catch(() => [] as RoomUnit[]);
 
     const substituteCandidatesBySourceType: Record<string, SubstituteRoomCandidateDto[]> = {};
+    const cleaningRoomsBySourceType: Record<string, CleaningSameTypeRoomDto[]> = {};
     const relevantSourceTypeIds = Array.from(
       new Set([
         ...bookingRooms.map((r) => String(r.roomId)),
@@ -289,7 +300,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
     ).filter(Boolean);
 
     for (const srcTypeId of relevantSourceTypeIds) {
-      substituteCandidatesBySourceType[srcTypeId] = await this.findReadySameOrEquivalentTierUnits(
+      const found = await this.findSameTypeUnits(
         em,
         booking,
         srcTypeId,
@@ -297,6 +308,8 @@ export class CheckInRoomIncidentService implements OnModuleInit {
         allHotelUnits,
         now,
       );
+      substituteCandidatesBySourceType[srcTypeId] = found.ready;
+      cleaningRoomsBySourceType[srcTypeId] = found.cleaning;
     }
 
     const assignedUnitsForIncidentReport = allHotelUnits
@@ -332,7 +345,19 @@ export class CheckInRoomIncidentService implements OnModuleInit {
         housekeepingState: u.housekeepingState,
       }));
 
+    const pendingRefund = await em.getRepository(BookingCancellationRequest).findOne({
+      where: { bookingId: String(booking.id), status: CancellationRequestStatus.PENDING },
+    });
+
     return {
+      pendingRefund: pendingRefund?.roomIncidentId
+        ? {
+            requestId: String(pendingRefund.id),
+            incidentId: String(pendingRefund.roomIncidentId),
+            refundAmount: Math.round(Number(pendingRefund.refundAmount || 0)),
+          }
+        : null,
+      cleaningRoomsBySourceType,
       bookingId: booking.id,
       bookingCode: booking.bookingCode,
       hotelId: booking.hotelId,
@@ -497,7 +522,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
           }),
         );
 
-        const pauseNote = `Phát sinh sự cố tại phòng #${defectiveUnit.roomNumber} (${roomTypeName}) khi khách tới Check-in: "${dto.incidentDescription.trim()}". Đã báo cáo Quản lý khách sạn để tạm hoãn nhận phòng lỗi, xử lý triệt để phòng #${defectiveUnit.roomNumber} và bù trừ đổi sang phòng khác cùng hạng tương tự cho khách.`;
+        const pauseNote = `Phát sinh sự cố tại phòng #${defectiveUnit.roomNumber} (${roomTypeName}) khi khách tới Check-in: "${dto.incidentDescription.trim()}". Đã báo cáo Quản lý khách sạn để tạm hoãn nhận phòng lỗi, xử lý triệt để phòng #${defectiveUnit.roomNumber} và đổi sang phòng khác đúng cùng hạng cho khách.`;
 
         booking.lateArrivalNote = pauseNote;
         booking.presenceVersion = Number(booking.presenceVersion || 1) + 1;
@@ -520,7 +545,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
         const allHotelUnits = await unitRepo
           .find({ where: { hotelId: String(booking.hotelId) } })
           .catch(() => [] as RoomUnit[]);
-        const substituteCandidates = await this.findReadySameOrEquivalentTierUnits(
+        const { ready: substituteCandidates } = await this.findSameTypeUnits(
           manager,
           booking,
           String(defectiveUnit.roomTypeId),
@@ -569,7 +594,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
     return {
       incident: txRes.incident,
       substituteCandidates: txRes.substituteCandidates,
-      message: `Đã báo cáo sự cố phòng #${txRes.incident.defectiveRoomNumber} cho Quản lý và tạm khóa phòng lỗi! Hiện có ${txRes.substituteCandidates.length} phòng trống sẵn sàng cùng hạng / hạng tương tự để đổi cho khách.`,
+      message: `Đã báo cáo sự cố phòng #${txRes.incident.defectiveRoomNumber} cho Quản lý và tạm khóa phòng lỗi! Hiện có ${txRes.substituteCandidates.length} phòng trống sẵn sàng đúng cùng hạng để đổi cho khách.`,
     };
   }
 
@@ -615,6 +640,8 @@ export class CheckInRoomIncidentService implements OnModuleInit {
           throw new NotFoundException(`Không tìm thấy đơn đặt phòng #${incident.bookingId}`);
         }
 
+        assertIncidentNotRefunded(incident);
+
         const defectiveUnit = await unitRepo.findOne({
           where: { id: String(incident.defectiveUnitId) },
         });
@@ -630,7 +657,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
         incident.managerRemediationNote = dto.managerRemediationNote.trim();
         const savedIncident = await incRepo.save(incident);
 
-        const logNote = `[QUẢN LÝ XÁC NHẬN TẠM HOÃN & XỬ LÝ TRIỆT ĐỂ PHÒNG #${incident.defectiveRoomNumber}]: "${dto.managerRemediationNote.trim()}" — Cho phép bù trừ đổi ngay sang 1 phòng khác cùng hạng tương tự (${incident.roomTypeName}, 0đ phụ thu) và hoàn tất Check-in cho khách.`;
+        const logNote = `[QUẢN LÝ XÁC NHẬN TẠM HOÃN & XỬ LÝ TRIỆT ĐỂ PHÒNG #${incident.defectiveRoomNumber}]: "${dto.managerRemediationNote.trim()}" — Cho phép đổi ngay sang 1 phòng khác đúng cùng hạng (${incident.roomTypeName}, 0đ phụ thu) và hoàn tất Check-in cho khách.`;
         await logRepo.save(
           logRepo.create({
             bookingId: booking.id,
@@ -669,10 +696,10 @@ export class CheckInRoomIncidentService implements OnModuleInit {
   }
 
   /**
-   * BƯỚC 3 (HÀM RIÊNG): BÙ TRỪ ĐỔI SANG 1 PHÒNG KHÁC HẠNG TƯƠNG TỰ (0Đ PHỤ THU) & HOÀN TẤT CHECK-IN PHÒNG MỚI CHO KHÁCH
+   * BƯỚC 3 (HÀM RIÊNG): ĐỔI SANG 1 PHÒNG KHÁC ĐÚNG CÙNG HẠNG (0Đ PHỤ THU) & HOÀN TẤT CHECK-IN PHÒNG MỚI CHO KHÁCH
    * (POST /booking-presence/room-incidents/:incidentId/compensate-swap-checkin)
    * - Giữ nguyên phòng lỗi cũ ở trạng thái khóa OUT_OF_ORDER để kỹ thuật xử lý triệt để.
-   * - Gỡ phân bổ khách khỏi phòng lỗi cũ, chuyển sang phòng thay thế cùng hạng (hoặc hạng tương tự không thu thêm tiền) đang trống sẵn sàng (READY),
+   * - Gỡ phân bổ khách khỏi phòng lỗi cũ, chuyển sang phòng thay thế đúng cùng hạng đang trống sẵn sàng (READY),
    *   và hoàn tất Check-in phòng mới ngay cho khách hàng!
    */
   async compensateSwapSameTierRoomAndCheckIn(
@@ -730,6 +757,19 @@ export class CheckInRoomIncidentService implements OnModuleInit {
           throw new NotFoundException(`Không tìm thấy đơn đặt phòng #${incident.bookingId}`);
         }
 
+        assertIncidentNotRefunded(incident);
+        const pendingRefund = await manager.getRepository(BookingCancellationRequest).findOne({
+          where: {
+            roomIncidentId: String(incident.id),
+            status: CancellationRequestStatus.PENDING,
+          },
+        });
+        if (pendingRefund) {
+          throw new ConflictException(
+            'Đang chờ khách xác nhận hoàn tiền cho phòng này. Hãy rút lại yêu cầu hoàn tiền trước khi đổi phòng.',
+          );
+        }
+
         const actorHotelRole = await this.getStaffRoleAtHotel(
           actor.id,
           actor.role,
@@ -776,27 +816,11 @@ export class CheckInRoomIncidentService implements OnModuleInit {
           throw new ForbiddenException('Phòng thay thế không thuộc khách sạn của đơn đặt phòng.');
         }
 
-        // Kiểm tra hạng phòng tương tự (ưu tiên đúng cùng loại phòng roomTypeId; nếu bật allowEquivalentTierIfSameFull thì cho phép hạng tương đương giá >= hạng gốc với 0đ phụ thu)
-        const [origRoomType, subRoomType] = await Promise.all([
-          roomRepo.findOne({ where: { id: String(incident.roomTypeId) } }).catch(() => null),
-          roomRepo.findOne({ where: { id: String(substituteUnit.roomTypeId) } }).catch(() => null),
-        ]);
-        const isExactSameTier = String(substituteUnit.roomTypeId) === String(incident.roomTypeId);
-        if (!isExactSameTier) {
-          if (!dto.allowEquivalentTierIfSameFull) {
-            throw new BadRequestException(
-              `SAME_TIER_REQUIRED: Phòng thay thế #${substituteUnit.roomNumber} thuộc hạng "${
-                subRoomType?.name || substituteUnit.roomTypeId
-              }", khác hạng gốc "${incident.roomTypeName}". Vui lòng chọn phòng cùng hạng hoặc bật bù trừ hạng tương đương.`,
-            );
-          }
-          const origPrice = Number(origRoomType?.pricePerNight || 0);
-          const subPrice = Number(subRoomType?.pricePerNight || 0);
-          if (subPrice < origPrice) {
-            throw new BadRequestException(
-              `CANNOT_DOWNGRADE_COMPENSATION: Không được đổi khách xuống hạng phòng thấp hơn giá đã đặt (${subRoomType?.name} < ${incident.roomTypeName}).`,
-            );
-          }
+        // Khách thuê hạng nào thì đổi đúng hạng đó, để số phòng được thuê của từng hạng không bị lệch
+        if (String(substituteUnit.roomTypeId) !== String(incident.roomTypeId)) {
+          throw new BadRequestException(
+            `SAME_TIER_REQUIRED: Phòng #${substituteUnit.roomNumber} khác hạng "${incident.roomTypeName}" khách đã đặt. Chỉ được đổi sang phòng cùng hạng; nếu hạng này hết phòng thì lập yêu cầu hoàn tiền cho khách.`,
+          );
         }
 
         // Kiểm tra phòng thay thế phải SẴN SÀNG (READY), không dính dọn 50 phút, không dính sự cố
@@ -831,11 +855,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
             ? await this.propertySettings.getHotelSettings(booking.hotelId).catch(() => null)
             : null;
         const ianaTz = settings?.ianaTimezone || 'Asia/Ho_Chi_Minh';
-        const stayNights = this.propertyClock.enumerateStayNights(
-          booking.checkInAt,
-          booking.checkOutAt,
-          ianaTz,
-        );
+        const stayNights = this.remainingStayNights(booking, now, ianaTz);
         const checkInLocalDate = this.propertyClock.toLocalDateStr(booking.checkInAt, ianaTz);
         const checkOutLocalDate = this.propertyClock.toLocalDateStr(booking.checkOutAt, ianaTz);
 
@@ -949,7 +969,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
                 fromRoomTypeId: String(incident.roomTypeId),
                 toRoomTypeId: String(substituteUnit.roomTypeId),
                 eventType: 'ROOM_MOVED',
-                moveType: isExactSameTier ? 'SAME_ROOM_TYPE' : 'COMPLIMENTARY_UPGRADE',
+                moveType: 'SAME_ROOM_TYPE',
                 priceDeltaVnd: 0,
                 reason: `Bù trừ đổi phòng #${incident.defectiveRoomNumber} bị sự cố sang phòng #${substituteUnit.roomNumber} và Check-in cho khách`,
                 actorId: String(actor.id),
@@ -982,8 +1002,12 @@ export class CheckInRoomIncidentService implements OnModuleInit {
         if (targetTicket) {
           targetTicket.allocatedUnitId = String(substituteUnit.id);
           targetTicket.allocatedRoomNumber = substituteUnit.roomNumber;
-          targetTicket.roomTypeId = String(substituteUnit.roomTypeId);
-          targetTicket.roomTypeName = subRoomType?.name || incident.roomTypeName;
+          await recordArrivedGuests(manager, booking, allTickets, [targetTicket], {
+            ticketGuestCounts:
+              dto.arrivedGuestCount === undefined
+                ? undefined
+                : [{ ticketId: String(targetTicket.id), guestCount: dto.arrivedGuestCount }],
+          });
           targetTicket.ticketStatus = OrderTicketStatus.CHECKED_IN;
           targetTicket.checkedInAt = now;
           targetTicket.checkedInBy = actor.id;
@@ -1012,7 +1036,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
         incident.substituteUnitId = String(substituteUnit.id);
         incident.substituteRoomNumber = substituteUnit.roomNumber;
         incident.substituteRoomTypeId = String(substituteUnit.roomTypeId);
-        incident.substituteRoomTypeName = subRoomType?.name || incident.roomTypeName;
+        incident.substituteRoomTypeName = incident.roomTypeName;
         incident.compensatedSwappedById = String(actor.id);
         incident.compensatedSwappedAt = now;
         const savedIncident = await incRepo.save(incident);
@@ -1021,7 +1045,7 @@ export class CheckInRoomIncidentService implements OnModuleInit {
           dto.note?.trim() ||
           `Đã bù trừ đổi từ phòng sự cố #${incident.defectiveRoomNumber} sang phòng #${
             substituteUnit.roomNumber
-          } (${subRoomType?.name || incident.roomTypeName}, 0đ phụ thu) và hoàn tất Check-in nhận phòng cho khách. Phòng #${
+          } (${incident.roomTypeName}, 0đ phụ thu) và hoàn tất Check-in nhận phòng cho khách. Phòng #${
             incident.defectiveRoomNumber
           } tiếp tục giữ khóa OUT_OF_ORDER để xử lý triệt để.`;
 
@@ -1159,25 +1183,53 @@ export class CheckInRoomIncidentService implements OnModuleInit {
     );
   }
 
-  private async findReadySameOrEquivalentTierUnits(
+  /** Phòng cùng hạng đang trống, giao được ngay cho khách trong suốt kỳ ở còn lại. */
+  async findReadySameTypeUnits(
+    em: EntityManager,
+    booking: Booking,
+    roomTypeId: string,
+    now: Date = new Date(),
+  ): Promise<SubstituteRoomCandidateDto[]> {
+    const where = { hotelId: String(booking.hotelId) };
+    const [rooms, units] = await Promise.all([
+      em.getRepository(Room).find({ where }),
+      em.getRepository(RoomUnit).find({ where }),
+    ]);
+    return (await this.findSameTypeUnits(em, booking, roomTypeId, rooms, units, now)).ready;
+  }
+
+  /**
+   * Các đêm khách còn ở tính từ bây giờ. Khách đến trễ một ngày thì đêm đã qua không được tính,
+   * nếu không phòng có khách ở đêm trước và đã trả sẽ bị coi là hết phòng.
+   */
+  private remainingStayNights(booking: Booking, now: Date, timeZone: string): string[] {
+    const nights = this.propertyClock.enumerateStayNights(
+      booking.checkInAt,
+      booking.checkOutAt,
+      timeZone,
+    );
+    // Đêm của ngày D kết thúc lúc 12:00 ngày D+1
+    const current = this.propertyClock.toLocalDateStr(new Date(now.getTime() - 12 * 3_600_000), timeZone);
+    const remaining = nights.filter((night) => night >= current);
+    return remaining.length > 0 ? remaining : nights.slice(-1);
+  }
+
+  private async findSameTypeUnits(
     em: EntityManager,
     booking: Booking,
     sourceRoomTypeId: string,
     allHotelRooms: Room[],
     allHotelUnits: RoomUnit[],
     now: Date,
-  ): Promise<SubstituteRoomCandidateDto[]> {
-    const roomById = new Map(allHotelRooms.map((r) => [String(r.id), r]));
-    const sourceRoom = roomById.get(String(sourceRoomTypeId));
-    const sourcePrice = Number(sourceRoom?.pricePerNight || 0);
-
+  ): Promise<{ ready: SubstituteRoomCandidateDto[]; cleaning: CleaningSameTypeRoomDto[] }> {
+    const room = allHotelRooms.find((r) => String(r.id) === String(sourceRoomTypeId));
     const settings =
       this.propertySettings && typeof this.propertySettings.getHotelSettings === 'function'
         ? await this.propertySettings.getHotelSettings(booking.hotelId).catch(() => null)
         : null;
-    const stayNights = this.propertyClock.enumerateStayNights(
-      booking.checkInAt,
-      booking.checkOutAt,
+    const stayNights = this.remainingStayNights(
+      booking,
+      now,
       settings?.ianaTimezone || 'Asia/Ho_Chi_Minh',
     );
 
@@ -1216,44 +1268,34 @@ export class CheckInRoomIncidentService implements OnModuleInit {
         : [];
     const taskByUnit = new Map(openTasks.map((t) => [String(t.unitId), t]));
 
-    const candidates: SubstituteRoomCandidateDto[] = [];
+    const ready: SubstituteRoomCandidateDto[] = [];
+    const cleaning: CleaningSameTypeRoomDto[] = [];
     for (const u of allHotelUnits) {
-      if (busyUnitIds.has(String(u.id))) continue;
+      if (String(u.roomTypeId) !== String(sourceRoomTypeId) || busyUnitIds.has(String(u.id))) continue;
       const rd = evaluatePhysicalUnitCheckInReadiness(u, taskByUnit.get(String(u.id)) || null, now);
-      if (!rd.isReadyForHandover) continue;
-
-      const uRoom = roomById.get(String(u.roomTypeId));
-      const uPrice = Number(uRoom?.pricePerNight || 0);
-      const isExactSameTier = String(u.roomTypeId) === String(sourceRoomTypeId);
-      const isEquivalentTier = !isExactSameTier && uPrice >= sourcePrice;
-
-      if (!isExactSameTier && !isEquivalentTier) continue;
-
-      candidates.push({
-        unitId: String(u.id),
-        roomNumber: u.roomNumber,
-        floor: u.floor,
-        roomTypeId: String(u.roomTypeId),
-        roomTypeName: uRoom?.name || `Hạng #${u.roomTypeId}`,
-        pricePerNight: uPrice,
-        isExactSameTier,
-        isEquivalentTier,
-        compensationPriceDeltaVnd: 0,
-        housekeepingState: u.housekeepingState,
-      });
+      if (rd.isReadyForHandover) {
+        ready.push({
+          unitId: String(u.id),
+          roomNumber: u.roomNumber,
+          floor: u.floor,
+          roomTypeId: String(u.roomTypeId),
+          roomTypeName: room?.name || `Hạng #${u.roomTypeId}`,
+          pricePerNight: Number(room?.pricePerNight || 0),
+          housekeepingState: u.housekeepingState,
+        });
+      } else if (!['OUT_OF_ORDER', 'UNVERIFIED'].includes(rd.blockingStage)) {
+        cleaning.push({ roomNumber: u.roomNumber, expectedReadyAt: rd.cleaningExpectedReadyAt });
+      }
     }
-
-    // Ưu tiên phòng cùng hạng 100% lên đầu, sau đó mới đến hạng tương đương giá từ thấp tới cao
-    candidates.sort((a, b) => {
-      if (a.isExactSameTier !== b.isExactSameTier) {
-        return a.isExactSameTier ? -1 : 1;
-      }
-      if (a.pricePerNight !== b.pricePerNight) {
-        return a.pricePerNight - b.pricePerNight;
-      }
-      return a.roomNumber.localeCompare(b.roomNumber, 'en', { numeric: true });
-    });
-
-    return candidates;
+    const byNumber = (a: { roomNumber: string }, b: { roomNumber: string }) =>
+      a.roomNumber.localeCompare(b.roomNumber, 'en', { numeric: true });
+    return { ready: ready.sort(byNumber), cleaning: cleaning.sort(byNumber) };
   }
+}
+
+function assertIncidentNotRefunded(incident: CheckInRoomIncident): void {
+  if (incident.status !== CheckInRoomIncidentStatus.REFUNDED_NO_ROOM) return;
+  throw new ConflictException(
+    `Khách của phòng #${incident.defectiveRoomNumber} đã nhận hoàn tiền nên không đổi phòng được nữa.`,
+  );
 }

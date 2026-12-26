@@ -10,7 +10,7 @@ import {
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'crypto';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Repository } from 'typeorm';
+import { DataSource, In, Repository, EntityManager } from 'typeorm';
 import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
 import { BookingRoom } from '../bookings/entities/booking-room.entity';
 import { assertBookingOperator } from '../bookings/services/booking-operation-policy';
@@ -43,24 +43,27 @@ import {
 import { PromotionRefundIntent, RefundIntentStatus } from './entities/promotion-refund-intent.entity';
 import {
   addDaysToDateStr,
-  affectsRoomCharge,
-  affectsServiceCharge,
+  CampaignConflictItem,
   computeBundledInvoiceQuote,
   computeNightlyQuote,
-  computeServiceItemPricing,
   detectCampaignConflicts,
   enumerateStayNights,
   hasCampaignEnded,
   hasCampaignStarted,
   hasRemainingCampaignBudget,
-  MAX_PROMOTION_DISCOUNT_PERCENT_EXCLUSIVE,
-  MIN_CAMPAIGN_DURATION_MS,
   ServiceCatalogRecord,
   toLocalHotelDate,
   validateRoomGuestCapacity,
 } from './promotion-engine';
 import { isPublishedCampaignAvailableForDirectQuote } from './pre-payment-direct-discount-policy';
 import { notifyNextJsPromotionRevalidate } from './nextjs-revalidator';
+import { generatePromotionCode, normalizePromotionName } from './promotion-campaign-template';
+import { assertRoomRentalDiscountAllowed } from './room-rental-promotion-policy';
+import {
+  getDiscountReviewWarning,
+  isDiscountAffectedByRoomPrice,
+} from './room-price-change-discount-review';
+import { findOnlinePaidSlipIds } from './online-paid-service-slips';
 import { computeServiceReceivableProjection } from './service-receivable-projection';
 import {
   loadEffectiveRoomTierCatalogFromDataSource,
@@ -70,6 +73,7 @@ import {
 import { MultiRoomInvoiceService } from '../payments/services/multi-room-invoice.service';
 import {
   assertServiceCampaignHasNoComplimentaryTargetsOnActivation,
+  assertServiceDiscountAllowed,
   computeTierQuotaAwareServicePromotionPricing,
   enrichCatalogRoomsWithPaidServicePolicy,
   validatePaidOnlyServicesForCampaign,
@@ -78,6 +82,7 @@ import {
   IN_STAY_BALANCE_COMPENSATION_SOURCE,
   InStayPromotionBalanceCompensationService,
 } from './in-stay-benefit-compensation.service';
+import { resolveRoomCapacity } from '../rooms/room-occupancy-policy';
 
 @Injectable()
 export class PromotionsService {
@@ -537,17 +542,21 @@ export class PromotionsService {
     };
   }
 
+  /** Qua hết ngày kết thúc thì chương trình kết thúc luôn, kể cả khi đang tạm dừng. */
   private async expireEndedCampaignsForHotel(hotelId: string, now: Date = new Date()): Promise<number> {
     if (typeof this.campaignRepo?.find !== 'function' || typeof this.campaignRepo?.save !== 'function') {
       return 0;
     }
-    const activeList = await this.campaignRepo.find({
-      where: { hotelId: String(hotelId), status: PromotionCampaignStatus.ACTIVE },
+    const unendedList = await this.campaignRepo.find({
+      where: {
+        hotelId: String(hotelId),
+        status: In([PromotionCampaignStatus.ACTIVE, PromotionCampaignStatus.PAUSED]),
+      },
     });
-    if (!Array.isArray(activeList) || activeList.length === 0) return 0;
+    if (!Array.isArray(unendedList) || unendedList.length === 0) return 0;
 
     let expiredCount = 0;
-    for (const camp of activeList) {
+    for (const camp of unendedList) {
       if (hasCampaignEnded(camp, now)) {
         camp.status = PromotionCampaignStatus.ENDED;
         await this.campaignRepo.save(camp);
@@ -560,138 +569,71 @@ export class PromotionsService {
     return expiredCount;
   }
 
-  private validateAndNormalizeCampaignTimeWindow(params: {
+  private isRealCalendarDate(value: string): boolean {
+    const day = String(value).trim();
+    return /^\d{4}-\d{2}-\d{2}$/.test(day) && addDaysToDateStr(day, 0) === day;
+  }
+
+  /** Chương trình tính tròn ngày: từ 00:00 ngày bắt đầu đến hết ngày kết thúc. */
+  private resolveCampaignPeriod(params: {
     stayStartDate?: string;
     stayEndDate?: string;
     stayEndExclusiveDate?: string;
-    bookableStartAt?: string | null;
-    bookableEndAt?: string | null;
-    isCreate: boolean;
     hasStartedAlready: boolean;
     existingStayStartDate?: string;
     existingStayEndExclusiveDate?: string;
-    existingBookableStartAt?: Date | null;
-    existingBookableEndAt?: Date | null;
     hotelTimezone?: string;
     now?: Date;
-  }) {
-    const now = params.now || new Date();
-    const tz = params.hotelTimezone || 'Asia/Ho_Chi_Minh';
-    const todayLocal = toLocalHotelDate(now, tz);
-
-    let resolvedBookableStartAt: Date | null = params.existingBookableStartAt
-      ? new Date(params.existingBookableStartAt)
-      : null;
-    if (params.bookableStartAt !== undefined) {
-      if (params.bookableStartAt === null || String(params.bookableStartAt).trim() === '') {
-        resolvedBookableStartAt = null;
-      } else {
-        const parsed = new Date(params.bookableStartAt);
-        if (Number.isNaN(parsed.getTime())) {
-          throw new BadRequestException('Thời gian bắt đầu chương trình (bookableStartAt) không hợp lệ.');
-        }
-        resolvedBookableStartAt = parsed;
+  }): {
+    stayStartDate: string;
+    stayEndExclusiveDate: string;
+    bookableStartAt: Date;
+    bookableEndAt: Date;
+  } {
+    for (const day of [params.stayStartDate, params.stayEndDate, params.stayEndExclusiveDate]) {
+      if (day && !this.isRealCalendarDate(day)) {
+        throw new BadRequestException('Ngày bắt đầu hoặc ngày kết thúc chương trình không hợp lệ.');
       }
     }
+    const todayLocal = toLocalHotelDate(
+      params.now || new Date(),
+      params.hotelTimezone || 'Asia/Ho_Chi_Minh',
+    );
 
-    let resolvedBookableEndAt: Date | null = params.existingBookableEndAt
-      ? new Date(params.existingBookableEndAt)
-      : null;
-    if (params.bookableEndAt !== undefined) {
-      if (params.bookableEndAt === null || String(params.bookableEndAt).trim() === '') {
-        resolvedBookableEndAt = null;
-      } else {
-        const parsed = new Date(params.bookableEndAt);
-        if (Number.isNaN(parsed.getTime())) {
-          throw new BadRequestException('Thời gian kết thúc chương trình (bookableEndAt) không hợp lệ.');
-        }
-        resolvedBookableEndAt = parsed;
-      }
-    }
-
-    const stayStartDate = params.stayStartDate
-      ? toLocalHotelDate(params.stayStartDate, tz)
-      : resolvedBookableStartAt
-      ? toLocalHotelDate(resolvedBookableStartAt, tz)
-      : params.existingStayStartDate || '';
-
+    const stayStartDate = params.stayStartDate?.trim() || params.existingStayStartDate || '';
     if (!stayStartDate) {
-      throw new BadRequestException('Vui lòng chọn thời gian bắt đầu chương trình giảm giá.');
+      throw new BadRequestException('Vui lòng chọn ngày bắt đầu chương trình giảm giá.');
     }
-
-    if (params.isCreate || !params.hasStartedAlready) {
-      if (stayStartDate < todayLocal) {
+    if (params.hasStartedAlready) {
+      if (stayStartDate !== params.existingStayStartDate) {
         throw new BadRequestException(
-          'Thời gian bắt đầu chương trình giảm giá không được chọn trước ngày hiện tại.',
+          'Chương trình đang trong thời gian diễn ra nên không được thay đổi ngày bắt đầu.',
         );
       }
-      if (resolvedBookableStartAt && toLocalHotelDate(resolvedBookableStartAt, tz) < todayLocal) {
-        throw new BadRequestException(
-          'Thời gian bắt đầu chương trình giảm giá không được chọn trước ngày hiện tại.',
-        );
-      }
-    } else if (params.stayStartDate && stayStartDate !== params.existingStayStartDate) {
-      throw new BadRequestException(
-        'Chương trình đang trong thời gian diễn ra nên không được thay đổi ngày bắt đầu.',
-      );
+    } else if (stayStartDate < todayLocal) {
+      throw new BadRequestException('Ngày bắt đầu chương trình không được trước ngày hiện tại.');
     }
 
-    if (resolvedBookableStartAt && resolvedBookableEndAt) {
-      if (resolvedBookableEndAt.getTime() <= resolvedBookableStartAt.getTime()) {
-        throw new BadRequestException(
-          'Thời gian kết thúc chương trình bắt buộc phải sau thời gian bắt đầu.',
-        );
-      }
-      if (
-        resolvedBookableEndAt.getTime() - resolvedBookableStartAt.getTime() <
-        MIN_CAMPAIGN_DURATION_MS
-      ) {
-        throw new BadRequestException(
-          'Một chương trình giảm giá tối thiểu phải diễn ra trong vòng 1 ngày (tối thiểu 24 giờ).',
-        );
-      }
+    const stayEndExclusiveDate =
+      params.stayEndExclusiveDate?.trim() ||
+      (params.stayEndDate
+        ? addDaysToDateStr(params.stayEndDate.trim(), 1)
+        : params.existingStayEndExclusiveDate || '');
+    if (!stayEndExclusiveDate) {
+      throw new BadRequestException('Vui lòng chọn ngày kết thúc chương trình giảm giá.');
     }
-
-    let stayEndExclusiveDate = '';
-    if (params.stayEndExclusiveDate) {
-      stayEndExclusiveDate = toLocalHotelDate(params.stayEndExclusiveDate, tz);
-    } else if (params.stayEndDate) {
-      const endInclusive = toLocalHotelDate(params.stayEndDate, tz);
-      if (!(resolvedBookableStartAt && resolvedBookableEndAt) && endInclusive <= stayStartDate) {
-        throw new BadRequestException(
-          'Thời gian kết thúc chương trình phải sau thời gian bắt đầu và chương trình tối thiểu phải diễn ra trong vòng 1 ngày.',
-        );
-      }
-      stayEndExclusiveDate = addDaysToDateStr(endInclusive, 1);
-    } else if (resolvedBookableEndAt) {
-      stayEndExclusiveDate = addDaysToDateStr(
-        toLocalHotelDate(new Date(resolvedBookableEndAt.getTime() - 1), tz),
-        1,
-      );
-    } else {
-      stayEndExclusiveDate = params.existingStayEndExclusiveDate || '';
+    if (stayEndExclusiveDate <= stayStartDate) {
+      throw new BadRequestException('Ngày kết thúc chương trình không được trước ngày bắt đầu.');
     }
-
-    if (!stayEndExclusiveDate || stayEndExclusiveDate <= stayStartDate) {
-      throw new BadRequestException(
-        'Thời gian kết thúc chương trình bắt buộc phải sau thời gian bắt đầu và chương trình tối thiểu phải diễn ra trong vòng 1 ngày.',
-      );
-    }
-
-    const endAlreadyPassed = resolvedBookableEndAt
-      ? resolvedBookableEndAt.getTime() <= now.getTime()
-      : stayEndExclusiveDate <= todayLocal;
-    if (endAlreadyPassed) {
-      throw new BadRequestException(
-        'Thời gian kết thúc của chương trình giảm giá phải nằm sau thời điểm hiện tại.',
-      );
+    if (stayEndExclusiveDate <= todayLocal) {
+      throw new BadRequestException('Ngày kết thúc chương trình không được trước ngày hiện tại.');
     }
 
     return {
       stayStartDate,
       stayEndExclusiveDate,
-      bookableStartAt: resolvedBookableStartAt,
-      bookableEndAt: resolvedBookableEndAt,
+      bookableStartAt: new Date(`${stayStartDate}T00:00:00+07:00`),
+      bookableEndAt: new Date(`${stayEndExclusiveDate}T00:00:00+07:00`),
     };
   }
 
@@ -785,11 +727,23 @@ export class PromotionsService {
     return Math.max(counterUsed, qCnt + srCnt, bCnt);
   }
 
+  /** Cảnh báo khi giá phòng đã đổi làm mức giảm của chương trình thuê phòng vượt ngưỡng cho phép. */
+  private async loadDiscountReviewWarning(
+    campaign: PromotionCampaign,
+    now: Date,
+    runner?: { query?: (sql: string, params?: unknown[]) => Promise<unknown[]> },
+  ): Promise<string | null> {
+    if (!isDiscountAffectedByRoomPrice(campaign, now)) return null;
+    const rooms = await this.loadHotelRoomsAndServicesCatalog(campaign.hotelId, runner);
+    return getDiscountReviewWarning(campaign, rooms, now);
+  }
+
   private buildCampaignLifecycleState(
     campaign: PromotionCampaign,
     canManage: boolean,
     usedOrdersCount: number,
     now: Date = new Date(),
+    discountReviewWarning: string | null = null,
   ) {
     const promotionKind = this.inferCampaignPromotionKind(campaign);
     const hasStarted = hasCampaignStarted(campaign, now);
@@ -804,6 +758,7 @@ export class PromotionsService {
         usedOrdersCount,
         hasOrdersUsed,
         canEdit: false,
+        discountEditOnly: false,
         editLockCode: 'STAFF_READ_ONLY' as const,
         editLockReason:
           'Nhân viên chỉ có quyền xem, không được phép tạo hoặc chỉnh sửa chương trình giảm giá.',
@@ -818,12 +773,16 @@ export class PromotionsService {
         usedOrdersCount,
         hasOrdersUsed,
         canEdit: false,
+        discountEditOnly: false,
         editLockCode: 'CAMPAIGN_ENDED' as const,
         editLockReason: 'Chương trình giảm giá đã kết thúc hoặc bị đóng nên không thể chỉnh sửa.',
       };
     }
 
-    if (hasStarted && hasOrdersUsed) {
+    // Đang tạm dừng mà giá phòng đổi làm mức giảm vượt ngưỡng: phải cho sửa lại mức giảm thì mới mở lại được.
+    const mustFixDiscount =
+      campaign.status === PromotionCampaignStatus.PAUSED && discountReviewWarning !== null;
+    if (hasStarted && hasOrdersUsed && !mustFixDiscount) {
       return {
         promotionKind,
         hasStarted,
@@ -831,6 +790,7 @@ export class PromotionsService {
         usedOrdersCount,
         hasOrdersUsed,
         canEdit: false,
+        discountEditOnly: false,
         editLockCode: 'LOCKED_ACTIVE_WITH_ORDERS' as const,
         editLockReason:
           promotionKind === 'ROOM_RENTAL'
@@ -846,6 +806,7 @@ export class PromotionsService {
       usedOrdersCount,
       hasOrdersUsed,
       canEdit: true,
+      discountEditOnly: hasStarted && hasOrdersUsed,
       editLockCode: null,
       editLockReason: null,
     };
@@ -914,16 +875,9 @@ export class PromotionsService {
         ? 'ROOM_SERVICE'
         : 'ROOM_RENTAL');
 
-    const hasQuotaBenefit =
-      resolvedPromotionKind === 'ROOM_RENTAL' &&
-      input.benefitKind === BenefitKind.INCLUDED_QUOTA &&
-      Array.isArray(input.packageConfig?.includedQuotas) &&
-      input.packageConfig!.includedQuotas!.some((q) => Number(q.quantity || 0) > 0);
-
     if (
       resolvedPromotionKind === 'ROOM_RENTAL' &&
-      input.applyRoomDiscount === false &&
-      !hasQuotaBenefit
+      input.applyRoomDiscount === false
     ) {
       throw new BadRequestException(
         'Chương trình giảm giá thuê phòng bắt buộc phải bật áp dụng mức giảm cho ít nhất 1 loại phòng.',
@@ -950,11 +904,10 @@ export class PromotionsService {
       .filter(Boolean);
     const uniqueRoomIds = [...new Set(rawRoomIds)];
 
+    // Giảm giá dịch vụ chỉ chọn dịch vụ: mọi hạng phòng có bán dịch vụ đó đều được giảm.
     const resolvedRoomSelectionMode: 'ALL_ROOMS' | 'SELECTED_ROOMS' | null =
       resolvedPromotionKind === 'ROOM_SERVICE'
-        ? input.roomSelectionMode ||
-          input.packageConfig?.roomSelectionMode ||
-          (uniqueRoomIds.length > 0 ? 'SELECTED_ROOMS' : 'ALL_ROOMS')
+        ? 'ALL_ROOMS'
         : input.roomSelectionMode ||
           input.packageConfig?.roomSelectionMode ||
           (input.targetScope === PromotionTargetScope.ALL_ROOMS
@@ -1031,60 +984,24 @@ export class PromotionsService {
     if (resolvedPromotionKind === 'ROOM_RENTAL') {
       const roomDiscountType = input.discountType || PromotionDiscountType.FIXED_AMOUNT;
       const roomDiscountValue = Number(input.discountValue ?? 0);
+      assertRoomRentalDiscountAllowed({
+        discountType: roomDiscountType,
+        discountValue: roomDiscountValue,
+        rooms: selectedRooms,
+      });
 
-      if (!hasQuotaBenefit) {
-        if (!Number.isFinite(roomDiscountValue) || roomDiscountValue <= 0) {
-          throw new BadRequestException('Giá trị giảm giá thuê phòng phải lớn hơn 0.');
-        }
-
-        if (roomDiscountType === PromotionDiscountType.PERCENT) {
-          if (roomDiscountValue >= MAX_PROMOTION_DISCOUNT_PERCENT_EXCLUSIVE) {
-            throw new BadRequestException(
-              `Tỷ lệ phần trăm giảm giá thuê phòng chỉ được phép dưới ${MAX_PROMOTION_DISCOUNT_PERCENT_EXCLUSIVE}% (không được từ ${MAX_PROMOTION_DISCOUNT_PERCENT_EXCLUSIVE}% trở lên).`,
-            );
-          }
-          if (selectedRooms.length > 0) {
-            const zeroPriceRoom = selectedRooms.find((r) => Number(r.pricePerNight || 0) <= 0);
-            if (zeroPriceRoom) {
-              throw new BadRequestException(
-                `Loại phòng "${zeroPriceRoom.name}" có giá thuê gốc 0đ nên không thể áp dụng chương trình giảm giá.`,
-              );
-            }
-          }
-        } else {
-          // Giảm số tiền mặc định cố định (FIXED_AMOUNT / SERVICE_CREDIT): bắt buộc < giá thuê gốc của từng phòng được chọn
-          if (selectedRooms.length > 0) {
-            const sortedByPrice = [...selectedRooms].sort(
-              (a, b) => Number(a.pricePerNight || 0) - Number(b.pricePerNight || 0),
-            );
-            const lowestRoom = sortedByPrice[0];
-            const lowestPrice = Number(lowestRoom.pricePerNight || 0);
-            if (lowestPrice <= 0 || roomDiscountValue >= lowestPrice) {
-              throw new BadRequestException(
-                `Số tiền giảm mặc định (${roomDiscountValue.toLocaleString('vi-VN')}đ) bắt buộc phải nhỏ hơn giá thuê phòng gốc của loại phòng "${lowestRoom.name}" (${lowestPrice.toLocaleString('vi-VN')}đ/đêm).`,
-              );
-            }
-          }
-        }
-      }
-
-      const normalizedPackageConfig: NonNullable<PromotionCampaign['packageConfig']> = {
-        ...(input.packageConfig || {}),
+      const roomRentalConfig: NonNullable<PromotionCampaign['packageConfig']> = {
         promotionKind: 'ROOM_RENTAL',
         roomSelectionMode: resolvedRoomSelectionMode,
         applyRoomDiscount: true,
         applyServiceDiscount: false,
         serviceSelectionMode: 'NONE',
-        serviceDiscountType: undefined,
         serviceDiscountValue: 0,
       };
 
       return {
         promotionKind: 'ROOM_RENTAL' as const,
-        chargeComponentType:
-          input.chargeComponentType === ChargeComponentType.PACKAGE_COMPONENT
-            ? ChargeComponentType.PACKAGE_COMPONENT
-            : ChargeComponentType.ROOM_NIGHT,
+        chargeComponentType: ChargeComponentType.ROOM_NIGHT,
         targetScope:
           resolvedRoomSelectionMode === 'ALL_ROOMS'
             ? PromotionTargetScope.ALL_ROOMS
@@ -1093,21 +1010,23 @@ export class PromotionsService {
         targetServiceIds: null,
         discountType: roomDiscountType,
         discountValue: roomDiscountValue,
-        packageConfig: normalizedPackageConfig,
+        packageConfig: roomRentalConfig,
       };
     }
 
     // 3B. KIỂU 2: CHƯƠNG TRÌNH GIẢM GIÁ CHO CÁC GÓI DỊCH VỤ TRẢ PHÍ CỦA TỪNG LOẠI PHÒNG (ROOM_SERVICE)
     // Tách riêng chính sách kiểm tra: CHỈ cho phép tạo chương trình giảm giá cho các dịch vụ CÓ TRẢ PHÍ (> 0đ),
     // cấm tuyệt đối các dịch vụ miễn phí chung và dịch vụ miễn phí mặc định đã có sẵn theo hạng phòng.
+    const requestedServiceMode =
+      input.serviceSelectionMode || input.packageConfig?.serviceSelectionMode;
     const resolvedServiceSelectionMode: 'ALL_ROOM_SERVICES' | 'SELECTED_ROOM_SERVICES' =
-      input.serviceSelectionMode === 'ALL_ROOM_SERVICES' ||
-      input.packageConfig?.serviceSelectionMode === 'ALL_ROOM_SERVICES' ||
-      input.targetScope === PromotionTargetScope.ALL_SERVICES
+      requestedServiceMode === 'ALL_ROOM_SERVICES' ||
+      (requestedServiceMode !== 'SELECTED_ROOM_SERVICES' &&
+        input.targetScope === PromotionTargetScope.ALL_SERVICES)
         ? 'ALL_ROOM_SERVICES'
         : 'SELECTED_ROOM_SERVICES';
 
-    const { selectedServicesList, resolvedTargetServiceIds } =
+    const { resolvedTargetServiceIds } =
       await validatePaidOnlyServicesForCampaign({
         hotelId,
         hasCatalogRooms,
@@ -1131,41 +1050,11 @@ export class PromotionsService {
         ? Number(input.discountValue)
         : Number(input.packageConfig?.serviceDiscountValue ?? 0);
 
-    if (!Number.isFinite(svcDiscountValue) || svcDiscountValue <= 0) {
-      throw new BadRequestException('Giá trị giảm giá của gói dịch vụ phải lớn hơn 0.');
-    }
+    assertServiceDiscountAllowed(svcDiscountType, svcDiscountValue);
 
-    if (svcDiscountType === PromotionDiscountType.PERCENT) {
-      if (svcDiscountValue >= MAX_PROMOTION_DISCOUNT_PERCENT_EXCLUSIVE) {
-        throw new BadRequestException(
-          `Tỷ lệ phần trăm giảm giá dịch vụ chỉ được phép dưới ${MAX_PROMOTION_DISCOUNT_PERCENT_EXCLUSIVE}% (không được từ ${MAX_PROMOTION_DISCOUNT_PERCENT_EXCLUSIVE}% trở lên).`,
-        );
-      }
-    } else {
-      // Giảm số tiền mặc định cố định cho gói dịch vụ: bắt buộc < giá gốc của từng gói dịch vụ được chọn
-      if (selectedServicesList.length > 0) {
-        const sortedByBasePrice = [...selectedServicesList].sort(
-          (a, b) => Number(a.basePrice || 0) - Number(b.basePrice || 0),
-        );
-        const lowestSvc = sortedByBasePrice[0];
-        const lowestSvcPrice = Number(lowestSvc.basePrice || 0);
-        if (lowestSvcPrice <= 0 || svcDiscountValue >= lowestSvcPrice) {
-          throw new BadRequestException(
-            `Số tiền giảm mặc định (${svcDiscountValue.toLocaleString('vi-VN')}đ) bắt buộc phải nhỏ hơn giá gốc của gói dịch vụ "${lowestSvc.name}" (${lowestSvcPrice.toLocaleString('vi-VN')}đ/${lowestSvc.unit}).`,
-          );
-        }
-      }
-    }
-
-    const effectiveRoomScopeMode = resolvedRoomSelectionMode || 'ALL_ROOMS';
-    const normalizedPackageConfig: NonNullable<PromotionCampaign['packageConfig']> = {
-      ...(input.packageConfig || {}),
+    const serviceConfig: NonNullable<PromotionCampaign['packageConfig']> = {
       promotionKind: 'ROOM_SERVICE',
-      roomSelectionMode: effectiveRoomScopeMode,
-      allocatedRoomIds:
-        effectiveRoomScopeMode === 'SELECTED_ROOMS' && resolvedTargetRoomIds
-          ? resolvedTargetRoomIds
-          : undefined,
+      roomSelectionMode: 'ALL_ROOMS',
       applyRoomDiscount: false,
       applyServiceDiscount: true,
       serviceSelectionMode: resolvedServiceSelectionMode,
@@ -1185,31 +1074,61 @@ export class PromotionsService {
       targetServiceIds: resolvedTargetServiceIds,
       discountType: svcDiscountType,
       discountValue: svcDiscountValue,
-      packageConfig: normalizedPackageConfig,
+      packageConfig: serviceConfig,
     };
+  }
+
+  /**
+   * Khuôn mẫu chương trình giảm giá chỉ gồm tên, ngày bắt đầu, ngày kết thúc, đối tượng áp dụng và mức giảm.
+   * Đối tượng là các hạng phòng (giảm giá thuê phòng) hoặc các dịch vụ trả phí (giảm giá dịch vụ).
+   */
+  private assertCampaignTemplateOnly(
+    kind: 'ROOM_RENTAL' | 'ROOM_SERVICE',
+    dto: CreatePromotionCampaignDto | UpdatePromotionCampaignDto,
+  ): void {
+    const hasExtraCondition =
+      Number(dto.floorPrice || 0) > 0 ||
+      Number(dto.minOrderAmount || 0) > 0 ||
+      (dto.budgetTotal !== undefined && dto.budgetTotal !== null) ||
+      (dto.maxRedemptions !== undefined && dto.maxRedemptions !== null) ||
+      (dto.benefitKind !== undefined && dto.benefitKind !== BenefitKind.ROOM_PRICE_ADJUSTMENT) ||
+      (dto.packageConfig?.includedQuotas || []).length > 0;
+    if (hasExtraCondition) {
+      throw new BadRequestException(
+        'Chương trình giảm giá chỉ gồm tên, ngày bắt đầu, ngày kết thúc, đối tượng áp dụng và mức giảm; không đặt thêm điều kiện khác.',
+      );
+    }
+    const limitsRooms =
+      dto.roomSelectionMode === 'SELECTED_ROOMS' ||
+      dto.packageConfig?.roomSelectionMode === 'SELECTED_ROOMS' ||
+      (dto.targetRoomIds || []).length > 0 ||
+      (dto.packageConfig?.allocatedRoomIds || []).length > 0;
+    if (kind === 'ROOM_SERVICE' && limitsRooms) {
+      throw new BadRequestException(
+        'Chương trình giảm giá dịch vụ chỉ chọn dịch vụ trả phí; mọi hạng phòng có bán dịch vụ đó đều được giảm.',
+      );
+    }
+  }
+
+  private formatCampaignConflictMessage(conflicts: CampaignConflictItem[]): string {
+    return `${conflicts.map((c) => c.reason).join('; ')}. Hai chương trình giảm giá cùng loại không được trùng ngày, vui lòng chọn ngày khác.`;
+  }
+
+  /** Khóa lịch khuyến mãi của khách sạn để 2 quản lý không cùng lúc kích hoạt / dời lịch chồng lên nhau. */
+  private async lockHotelPromotionSchedule(em: EntityManager, hotelId: string): Promise<void> {
+    if (!em.query) return;
+    await em.query(
+      `INSERT IGNORE INTO hotel_assignment_dispatch_locks (hotel_id, version, updated_at) VALUES (?, 0, NOW())`,
+      [hotelId],
+    );
+    await em.query(
+      `SELECT hotel_id FROM hotel_assignment_dispatch_locks WHERE hotel_id = ? FOR UPDATE`,
+      [hotelId],
+    );
   }
 
   async createCampaign(actor: { id: string; role: string }, dto: CreatePromotionCampaignDto) {
     await this.assertHotelManager(actor, dto.hotelId);
-    const timeWindow = this.validateAndNormalizeCampaignTimeWindow({
-      stayStartDate: dto.stayStartDate,
-      stayEndDate: dto.stayEndDate,
-      stayEndExclusiveDate: dto.stayEndExclusiveDate,
-      bookableStartAt: dto.bookableStartAt,
-      bookableEndAt: dto.bookableEndAt,
-      isCreate: true,
-      hasStartedAlready: false,
-    });
-    if (dto.serviceStartHour !== undefined && dto.serviceEndHour !== undefined) {
-      if (
-        dto.serviceStartHour < 0 ||
-        dto.serviceEndHour > 24 ||
-        dto.serviceStartHour >= dto.serviceEndHour
-      ) {
-        throw new BadRequestException('Khung giờ dịch vụ [serviceStartHour, serviceEndHour) không hợp lệ.');
-      }
-    }
-
     const resolvedTargets = await this.resolveAndValidateCampaignTargets(dto.hotelId, {
       promotionKind: dto.promotionKind,
       roomSelectionMode: dto.roomSelectionMode,
@@ -1228,10 +1147,19 @@ export class PromotionsService {
       packageConfig: dto.packageConfig || null,
     });
 
+    this.assertCampaignTemplateOnly(resolvedTargets.promotionKind, dto);
+    const period = this.resolveCampaignPeriod({
+      stayStartDate: dto.stayStartDate,
+      stayEndDate: dto.stayEndDate,
+      stayEndExclusiveDate: dto.stayEndExclusiveDate,
+      hasStartedAlready: false,
+    });
+    const name = normalizePromotionName(dto.name);
+
     const candidate = this.campaignRepo.create({
       hotelId: dto.hotelId,
-      code: dto.code.trim().toUpperCase(),
-      name: dto.name.trim(),
+      code: String(dto.code || '').trim().toUpperCase() || generatePromotionCode(name),
+      name,
       description: dto.description || null,
       campaignType: dto.campaignType || PromotionCampaignType.STAY_DATE,
       status: PromotionCampaignStatus.DRAFT,
@@ -1239,28 +1167,16 @@ export class PromotionsService {
       targetScope: resolvedTargets.targetScope,
       targetRoomIds: resolvedTargets.targetRoomIds,
       targetServiceIds: resolvedTargets.targetServiceIds,
-      stayStartDate: timeWindow.stayStartDate,
-      stayEndExclusiveDate: timeWindow.stayEndExclusiveDate,
-      bookableStartAt: timeWindow.bookableStartAt,
-      bookableEndAt: timeWindow.bookableEndAt,
-      serviceStartHour:
-        resolvedTargets.promotionKind === 'ROOM_SERVICE' ? (dto.serviceStartHour ?? 0) : null,
-      serviceEndHour:
-        resolvedTargets.promotionKind === 'ROOM_SERVICE' ? (dto.serviceEndHour ?? 24) : null,
+      ...period,
       discountType: resolvedTargets.discountType,
       discountValue: resolvedTargets.discountValue,
-      floorPrice: dto.floorPrice ?? 0,
-      maxDiscountPerNight: dto.maxDiscountPerNight ?? null,
-      maxDiscountPerBooking: dto.maxDiscountPerBooking ?? null,
-      minNights: dto.minNights ?? 1,
-      minRooms: dto.minRooms ?? 1,
-      minGuests: dto.minGuests ?? 1,
-      minOrderAmount: dto.minOrderAmount ?? 0,
-      benefitKind: dto.benefitKind || BenefitKind.ROOM_PRICE_ADJUSTMENT,
+      floorPrice: 0,
+      minOrderAmount: 0,
+      benefitKind: BenefitKind.ROOM_PRICE_ADJUSTMENT,
       existingBookingsEligible: dto.existingBookingsEligible ?? true,
       retroactiveMode: dto.retroactiveMode ?? false,
-      budgetTotal: dto.budgetTotal ?? null,
-      maxRedemptions: dto.maxRedemptions ?? null,
+      budgetTotal: null,
+      maxRedemptions: null,
       packageConfig: resolvedTargets.packageConfig,
       version: 1,
       createdBy: actor.id,
@@ -1275,12 +1191,14 @@ export class PromotionsService {
         ]),
       },
     });
-    const conflictWarnings = detectCampaignConflicts(candidate, activeOrApproved);
+    const conflicts = detectCampaignConflicts(candidate, activeOrApproved);
+    if (conflicts.length > 0) {
+      throw new ConflictException(this.formatCampaignConflictMessage(conflicts));
+    }
     const saved = await this.campaignRepo.save(candidate);
     const lifecycle = this.buildCampaignLifecycleState(saved, true, 0, new Date());
     return {
       campaign: Object.assign(saved, lifecycle),
-      conflictWarnings,
     };
   }
 
@@ -1308,12 +1226,27 @@ export class PromotionsService {
       const runner = em as unknown as { query?: (sql: string, params?: unknown[]) => Promise<unknown[]> };
       const now = new Date();
       const usedOrdersCount = await this.countCampaignUsedOrders(campaign, runner);
-      const lifecycle = this.buildCampaignLifecycleState(campaign, true, usedOrdersCount, now);
+      const lifecycle = this.buildCampaignLifecycleState(
+        campaign,
+        true,
+        usedOrdersCount,
+        now,
+        await this.loadDiscountReviewWarning(campaign, now, runner),
+      );
 
       // 2. Chặn sửa khi đã kết thúc hoặc khi ĐANG DIỄN RA VÀ ĐÃ CÓ ĐƠN HÀNG SỬ DỤNG ƯU ĐÃI (Khóa chết form edit!)
       if (!lifecycle.canEdit) {
         throw new ConflictException(
           `${lifecycle.editLockCode || 'CAMPAIGN_LOCKED'}: ${lifecycle.editLockReason}`,
+        );
+      }
+      const changesMoreThanDiscount = Object.entries(dto).some(
+        ([field, value]) =>
+          value !== undefined && !['promotionKind', 'discountType', 'discountValue'].includes(field),
+      );
+      if (lifecycle.discountEditOnly && changesMoreThanDiscount) {
+        throw new ConflictException(
+          'Chương trình đang tạm dừng và đã có đơn hàng sử dụng nên chỉ được điều chỉnh mức giảm, không được đổi tên, thời gian hay hạng phòng áp dụng.',
         );
       }
 
@@ -1325,45 +1258,18 @@ export class PromotionsService {
         );
       }
 
-      const timeWindow = this.validateAndNormalizeCampaignTimeWindow({
+      this.assertCampaignTemplateOnly(existingKind, dto);
+
+      const period = this.resolveCampaignPeriod({
         stayStartDate: dto.stayStartDate,
         stayEndDate: dto.stayEndDate,
         stayEndExclusiveDate: dto.stayEndExclusiveDate,
-        bookableStartAt: dto.bookableStartAt,
-        bookableEndAt: dto.bookableEndAt,
-        isCreate: false,
         hasStartedAlready: lifecycle.hasStarted,
         existingStayStartDate: campaign.stayStartDate,
         existingStayEndExclusiveDate: campaign.stayEndExclusiveDate,
-        existingBookableStartAt: campaign.bookableStartAt,
-        existingBookableEndAt: campaign.bookableEndAt,
         hotelTimezone: campaign.hotelTimezone,
         now,
       });
-      const nextStayStartDate = timeWindow.stayStartDate;
-      const nextStayEndExclusiveDate = timeWindow.stayEndExclusiveDate;
-
-      const nextServiceStartHour =
-        dto.serviceStartHour !== undefined ? dto.serviceStartHour : campaign.serviceStartHour;
-      const nextServiceEndHour =
-        dto.serviceEndHour !== undefined ? dto.serviceEndHour : campaign.serviceEndHour;
-
-      if (
-        nextServiceStartHour !== null &&
-        nextServiceStartHour !== undefined &&
-        nextServiceEndHour !== null &&
-        nextServiceEndHour !== undefined
-      ) {
-        if (
-          nextServiceStartHour < 0 ||
-          nextServiceEndHour > 24 ||
-          nextServiceStartHour >= nextServiceEndHour
-        ) {
-          throw new BadRequestException(
-            'Khung giờ dịch vụ [serviceStartHour, serviceEndHour) không hợp lệ.',
-          );
-        }
-      }
 
       const mergedPackageConfig = {
         ...(campaign.packageConfig || {}),
@@ -1425,17 +1331,10 @@ export class PromotionsService {
         runner,
       );
 
-      if (dto.name !== undefined) campaign.name = dto.name.trim();
+      if (dto.name !== undefined) campaign.name = normalizePromotionName(dto.name);
       if (dto.description !== undefined) campaign.description = dto.description || null;
       if (dto.campaignType !== undefined) campaign.campaignType = dto.campaignType;
-      campaign.stayStartDate = nextStayStartDate;
-      campaign.stayEndExclusiveDate = nextStayEndExclusiveDate;
-      campaign.bookableStartAt = timeWindow.bookableStartAt;
-      campaign.bookableEndAt = timeWindow.bookableEndAt;
-      campaign.serviceStartHour =
-        existingKind === 'ROOM_SERVICE' ? (nextServiceStartHour ?? 0) : null;
-      campaign.serviceEndHour =
-        existingKind === 'ROOM_SERVICE' ? (nextServiceEndHour ?? 24) : null;
+      Object.assign(campaign, period);
       campaign.chargeComponentType = resolvedTargets.chargeComponentType;
       campaign.targetScope = resolvedTargets.targetScope;
       campaign.targetRoomIds = resolvedTargets.targetRoomIds;
@@ -1444,23 +1343,18 @@ export class PromotionsService {
       campaign.discountValue = resolvedTargets.discountValue;
       campaign.packageConfig = resolvedTargets.packageConfig;
 
-      if (dto.floorPrice !== undefined) campaign.floorPrice = dto.floorPrice;
-      if (dto.maxDiscountPerNight !== undefined) campaign.maxDiscountPerNight = dto.maxDiscountPerNight;
-      if (dto.maxDiscountPerBooking !== undefined) {
-        campaign.maxDiscountPerBooking = dto.maxDiscountPerBooking;
-      }
-      if (dto.minNights !== undefined) campaign.minNights = dto.minNights;
-      if (dto.minRooms !== undefined) campaign.minRooms = dto.minRooms;
-      if (dto.minGuests !== undefined) campaign.minGuests = dto.minGuests;
-      if (dto.minOrderAmount !== undefined) campaign.minOrderAmount = dto.minOrderAmount;
-      if (dto.benefitKind !== undefined) campaign.benefitKind = dto.benefitKind;
+      // Lưu lại theo khuôn mẫu mới thì các điều kiện cũ còn sót trên chương trình cũng được gỡ.
+      campaign.floorPrice = 0;
+      campaign.minOrderAmount = 0;
+      campaign.budgetTotal = null;
+      campaign.maxRedemptions = null;
+      campaign.benefitKind = BenefitKind.ROOM_PRICE_ADJUSTMENT;
       if (dto.existingBookingsEligible !== undefined) {
         campaign.existingBookingsEligible = dto.existingBookingsEligible;
       }
       if (dto.retroactiveMode !== undefined) campaign.retroactiveMode = dto.retroactiveMode;
-      if (dto.budgetTotal !== undefined) campaign.budgetTotal = dto.budgetTotal;
-      if (dto.maxRedemptions !== undefined) campaign.maxRedemptions = dto.maxRedemptions;
 
+      await this.lockHotelPromotionSchedule(em, campaign.hotelId);
       const activeList = await em.find(PromotionCampaign, {
         where: {
           hotelId: campaign.hotelId,
@@ -1472,18 +1366,8 @@ export class PromotionsService {
         },
       });
       const conflicts = detectCampaignConflicts(campaign, activeList);
-
-      if (
-        [
-          PromotionCampaignStatus.APPROVED,
-          PromotionCampaignStatus.SCHEDULED,
-          PromotionCampaignStatus.ACTIVE,
-        ].includes(campaign.status) &&
-        conflicts.length > 0
-      ) {
-        throw new ConflictException(
-          `Không thể lưu thay đổi do xung đột giảm giá chồng lấn: ${conflicts.map((c) => c.reason).join('; ')}`,
-        );
+      if (conflicts.length > 0) {
+        throw new ConflictException(this.formatCampaignConflictMessage(conflicts));
       }
 
       campaign.version = Number(campaign.version || 1) + 1;
@@ -1492,9 +1376,63 @@ export class PromotionsService {
       void notifyNextJsPromotionRevalidate(campaign.hotelId, 'PROMOTION_UPDATED');
       return {
         campaign: Object.assign(saved, updatedLifecycle),
-        conflictWarnings: conflicts,
       };
     });
+  }
+
+  /** Điều kiện chung trước khi cho chương trình chạy, dùng cho cả kích hoạt lần đầu và mở lại sau tạm dừng. */
+  private async assertCampaignReadyToRun(
+    em: EntityManager,
+    campaign: PromotionCampaign,
+  ): Promise<void> {
+    if (campaign.budgetTotal !== null && Number(campaign.budgetTotal) <= 0) {
+      throw new BadRequestException('Ngân sách chiến dịch = 0 nên không thể kích hoạt cấp mới.');
+    }
+
+    const catalogRooms = await this.loadHotelRoomsAndServicesCatalog(
+      campaign.hotelId,
+      em as unknown as { query?: (sql: string, params?: unknown[]) => Promise<unknown[]> },
+    );
+    if (this.inferCampaignPromotionKind(campaign) === 'ROOM_RENTAL') {
+      // Bản nháp có thể được tạo từ trước hoặc giá phòng đã đổi: kiểm tra lại mức giảm trước khi chạy.
+      const targetIds = new Set((campaign.targetRoomIds || []).map(String));
+      const targetsAllRooms =
+        campaign.targetScope === PromotionTargetScope.ALL_ROOMS ||
+        campaign.packageConfig?.roomSelectionMode === 'ALL_ROOMS';
+      assertRoomRentalDiscountAllowed({
+        discountType: campaign.discountType,
+        discountValue: Number(campaign.discountValue || 0),
+        rooms: targetsAllRooms
+          ? catalogRooms
+          : catalogRooms.filter((r) => targetIds.has(String(r.id))),
+      });
+    } else {
+      assertServiceDiscountAllowed(
+        campaign.packageConfig?.serviceDiscountType || campaign.discountType,
+        Number(campaign.packageConfig?.serviceDiscountValue ?? campaign.discountValue ?? 0),
+      );
+      assertServiceCampaignHasNoComplimentaryTargetsOnActivation({
+        targetServiceIds: campaign.targetServiceIds,
+        scopedRoomIds:
+          campaign.targetRoomIds || campaign.packageConfig?.allocatedRoomIds || null,
+        catalogRooms,
+      });
+    }
+
+    await this.lockHotelPromotionSchedule(em, campaign.hotelId);
+
+    const activeList = await em.find(PromotionCampaign, {
+      where: {
+        hotelId: campaign.hotelId,
+        status: In([PromotionCampaignStatus.APPROVED, PromotionCampaignStatus.SCHEDULED, PromotionCampaignStatus.ACTIVE]),
+      },
+    });
+    const conflicts = detectCampaignConflicts(campaign, activeList);
+    if (conflicts.length > 0) {
+      throw new ConflictException(
+        `Chưa thể kích hoạt. ${this.formatCampaignConflictMessage(conflicts)}`,
+      );
+    }
   }
 
   async approveAndActivateCampaign(actor: { id: string; role: string }, campaignId: string) {
@@ -1509,46 +1447,7 @@ export class PromotionsService {
       if (![PromotionCampaignStatus.DRAFT, PromotionCampaignStatus.SUBMITTED, PromotionCampaignStatus.APPROVED].includes(campaign.status)) {
         throw new ConflictException(`Không thể kích hoạt chiến dịch từ trạng thái ${campaign.status}`);
       }
-      if (campaign.budgetTotal !== null && Number(campaign.budgetTotal) <= 0) {
-        throw new BadRequestException('Ngân sách chiến dịch = 0 nên không thể kích hoạt cấp mới.');
-      }
-
-      if (this.inferCampaignPromotionKind(campaign) === 'ROOM_SERVICE') {
-        const catalogRooms = await this.loadHotelRoomsAndServicesCatalog(
-          campaign.hotelId,
-          em as unknown as { query?: (sql: string, params?: unknown[]) => Promise<unknown[]> },
-        );
-        assertServiceCampaignHasNoComplimentaryTargetsOnActivation({
-          targetServiceIds: campaign.targetServiceIds,
-          scopedRoomIds:
-            campaign.targetRoomIds || campaign.packageConfig?.allocatedRoomIds || null,
-          catalogRooms,
-        });
-      }
-
-      if (em.query) {
-        await em.query(
-          `INSERT IGNORE INTO hotel_assignment_dispatch_locks (hotel_id, version, updated_at) VALUES (?, 0, NOW())`,
-          [campaign.hotelId],
-        );
-        await em.query(
-          `SELECT hotel_id FROM hotel_assignment_dispatch_locks WHERE hotel_id = ? FOR UPDATE`,
-          [campaign.hotelId],
-        );
-      }
-
-      const activeList = await em.find(PromotionCampaign, {
-        where: {
-          hotelId: campaign.hotelId,
-          status: In([PromotionCampaignStatus.APPROVED, PromotionCampaignStatus.SCHEDULED, PromotionCampaignStatus.ACTIVE]),
-        },
-      });
-      const conflicts = detectCampaignConflicts(campaign, activeList);
-      if (conflicts.length > 0) {
-        throw new ConflictException(
-          `Chặn kích hoạt do xung đột giảm giá chồng lấn: ${conflicts.map((c) => c.reason).join('; ')}`,
-        );
-      }
+      await this.assertCampaignReadyToRun(em, campaign);
 
       const now = new Date();
       campaign.status = PromotionCampaignStatus.ACTIVE;
@@ -1602,11 +1501,53 @@ export class PromotionsService {
     const campaign = await this.campaignRepo.findOne({ where: { id: campaignId } });
     if (!campaign) throw new NotFoundException(`Không tìm thấy chiến dịch #${campaignId}`);
     await this.assertHotelManager(actor, campaign.hotelId);
+    if (
+      ![
+        PromotionCampaignStatus.APPROVED,
+        PromotionCampaignStatus.SCHEDULED,
+        PromotionCampaignStatus.ACTIVE,
+      ].includes(campaign.status)
+    ) {
+      throw new ConflictException('Chỉ tạm dừng được chương trình đã kích hoạt và chưa kết thúc.');
+    }
     campaign.status = PromotionCampaignStatus.PAUSED;
     campaign.pausedReason = reason || 'Quản lý tạm dừng cấp mới';
     const saved = await this.campaignRepo.save(campaign);
     void notifyNextJsPromotionRevalidate(campaign.hotelId, 'PROMOTION_PAUSED');
     return saved;
+  }
+
+  /** Mở lại chương trình đang tạm dừng. Mức giảm vượt ngưỡng theo giá phòng hiện tại thì phải sửa trước. */
+  async resumeCampaign(actor: { id: string; role: string }, campaignId: string) {
+    const resumed = await this.dataSource.transaction(async (em) => {
+      const campaign = await em.findOne(PromotionCampaign, {
+        where: { id: campaignId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!campaign) throw new NotFoundException(`Không tìm thấy chiến dịch #${campaignId}`);
+      await this.assertHotelManager(actor, campaign.hotelId);
+
+      if (campaign.status !== PromotionCampaignStatus.PAUSED) {
+        throw new ConflictException('Chỉ mở lại được chương trình đang tạm dừng.');
+      }
+      const now = new Date();
+      if (hasCampaignEnded(campaign, now)) {
+        throw new ConflictException('Chương trình đã qua ngày kết thúc nên coi như đã kết thúc, không thể mở lại.');
+      }
+      const discountReviewWarning = await this.loadDiscountReviewWarning(campaign, now, em);
+      if (discountReviewWarning) {
+        throw new ConflictException(`Chưa thể mở lại chương trình. ${discountReviewWarning}`);
+      }
+      await this.assertCampaignReadyToRun(em, campaign);
+
+      campaign.status = PromotionCampaignStatus.ACTIVE;
+      campaign.pausedReason = null;
+      // Giữ ngày công bố ban đầu: đây là chạy tiếp, không phải chương trình mới để bù thêm cho đơn cũ.
+      campaign.publishedAt = campaign.publishedAt || now;
+      return await em.save(PromotionCampaign, campaign);
+    });
+    void notifyNextJsPromotionRevalidate(resumed.hotelId, 'PROMOTION_ACTIVATED');
+    return resumed;
   }
 
   async getHotelCampaigns(hotelId: string, actor?: { id: string; role: string }) {
@@ -1625,11 +1566,22 @@ export class PromotionsService {
       where: { hotelId },
       order: { createdAt: 'DESC' },
     });
+    const rooms =
+      canManage && list.some((c) => isDiscountAffectedByRoomPrice(c, now))
+        ? await this.loadHotelRoomsAndServicesCatalog(hotelId)
+        : [];
     const enriched = await Promise.all(
       list.map(async (c) => {
         const usedOrdersCount = await this.countCampaignUsedOrders(c);
-        const lifecycle = this.buildCampaignLifecycleState(c, canManage, usedOrdersCount, now);
-        return Object.assign(c, lifecycle);
+        const discountReviewWarning = getDiscountReviewWarning(c, rooms, now);
+        const lifecycle = this.buildCampaignLifecycleState(
+          c,
+          canManage,
+          usedOrdersCount,
+          now,
+          discountReviewWarning,
+        );
+        return Object.assign(c, lifecycle, { discountReviewWarning });
       }),
     );
     return enriched;
@@ -1775,6 +1727,7 @@ export class PromotionsService {
       hasChildren: computed.hasChildren,
       maxAdultsPerRoom: Number(room.maxAdults || 2),
       maxChildrenPerRoom: Math.max(0, Number(room.maxChildren ?? 0)),
+      maxGuestsPerRoom: resolveRoomCapacity(room).maxGuests,
       roomBaseTotal: computed.roomBaseTotal,
       roomDiscountTotal: computed.roomDiscountTotal,
       roomMonetaryDiscountTotal: computed.roomMonetaryDiscountTotal,
@@ -1834,13 +1787,8 @@ export class PromotionsService {
         stayEndExclusiveDate: c.stayEndExclusiveDate,
         bookableStartAt: c.bookableStartAt,
         bookableEndAt: c.bookableEndAt,
-        serviceStartHour: c.serviceStartHour,
-        serviceEndHour: c.serviceEndHour,
         discountType: c.discountType,
         discountValue: c.discountValue,
-        minNights: c.minNights,
-        minRooms: c.minRooms,
-        minGuests: c.minGuests,
         minOrderAmount: c.minOrderAmount,
         benefitKind: c.benefitKind,
         packageConfig: c.packageConfig,
@@ -1858,10 +1806,12 @@ export class PromotionsService {
       },
     });
     const conflicts = detectCampaignConflicts(campaign, activeList);
+    const discountReviewWarning = await this.loadDiscountReviewWarning(campaign, new Date());
     return {
       campaign,
-      canPublish: conflicts.length === 0,
+      canPublish: conflicts.length === 0 && discountReviewWarning === null,
       conflicts,
+      discountReviewWarning,
     };
   }
 
@@ -3387,7 +3337,12 @@ export class PromotionsService {
           where: { bookingId: Number(booking.id) },
           order: { id: 'ASC' },
         });
-        serviceReceivables = (reqs || []).map((r) => computeServiceReceivableProjection(r, ledger));
+        const onlinePaidSlipIds = await findOnlinePaidSlipIds(this.dataSource, [booking.id]);
+        serviceReceivables = (reqs || []).map((r) =>
+          computeServiceReceivableProjection(r, ledger, {
+            paidOnline: onlinePaidSlipIds.has(String(r.id)),
+          }),
+        );
       }
     } catch {}
     const totalServiceAmountDue = serviceReceivables.reduce((s, r) => s + r.amountDue, 0);

@@ -19,6 +19,12 @@ export enum CancellationRequesterType {
   ADMIN = 'ADMIN',
 }
 
+/** FULL: hủy toàn bộ vé còn lại của hóa đơn · PARTIAL: chỉ hủy các vé được chọn, giữ các vé khác. */
+export enum CancellationScope {
+  FULL = 'FULL',
+  PARTIAL = 'PARTIAL',
+}
+
 @Entity('booking_cancellation_requests')
 export class BookingCancellationRequest {
   @PrimaryGeneratedColumn({
@@ -48,6 +54,22 @@ export class BookingCancellationRequest {
     default: CancellationRequesterType.CUSTOMER,
   })
   requesterType!: CancellationRequesterType;
+
+  @Column({
+    type: 'varchar',
+    length: 10,
+    default: CancellationScope.FULL,
+  })
+  scope!: CancellationScope;
+
+  /** Có giá trị: lễ tân lập vì phòng gặp sự cố và hết phòng cùng hạng để đổi; chỉ khách mới được xác nhận. */
+  @Column({
+    name: 'room_incident_id',
+    type: 'bigint',
+    unsigned: true,
+    nullable: true,
+  })
+  roomIncidentId!: string | null;
 
   @Column({
     type: 'text',

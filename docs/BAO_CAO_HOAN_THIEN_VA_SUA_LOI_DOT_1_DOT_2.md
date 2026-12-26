@@ -117,7 +117,7 @@ Tại thời điểm audit tĩnh ngày 28/10/2026, tài liệu audit chỉ là b
 | `SAFE-04` | Hủy phòng và hoàn tiền | Không can thiệp `CancellationsService` hay `RefundService`; No-show không tự ý hoàn tiền. |
 | `SAFE-05` | API cũ `PATCH /bookings/:id/status` | Giữ nguyên URL, DTO `{status, note}` và response structure; chỉ siết chặt kiểm tra thời hạn và lock. |
 | `SAFE-06` | API cũ `PATCH /bookings/:id/reassign` | Giữ nguyên URL, DTO và response `{message, booking, staff}`; đồng bộ nguyên tử state bên trong. |
-| `SAFE-07` | Đơn tại quầy / qua điện thoại (`WALK_IN`, `PHONE`) | Không bắt buộc VNPay `PAID` đối với đơn tạo tại quầy (`createFrontDeskBooking` giữ nguyên hoạt động). |
+| `SAFE-07` | Mọi đơn đều đặt online | Không còn đơn tại quầy / qua điện thoại; mọi đơn bắt buộc có giao dịch VNPay `PAID`. |
 | `SAFE-08` | Dữ liệu DB hiện hữu | Không DROP bảng, không đổi kiểu dữ liệu; chỉ cập nhật entity tương thích với schema migration có sẵn. |
 
 ---

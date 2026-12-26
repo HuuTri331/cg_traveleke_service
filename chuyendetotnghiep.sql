@@ -7,7 +7,7 @@
 --   3. Quản lý Ca trực, Bàn giao ca & Phê duyệt (staff_shifts, shift_handovers, approval_requests)
 --   4. Đợt 1 & Đợt 2: Đơn xin nghỉ/đi muộn, Khóa điều phối, Phân công tự động 40/120 phút & Hiện diện No-Show/Check-in muộn
 --   5. Đợt 3 & Đợt 4: Ủy quyền hỗ trợ tạm thời (Coverage Grants & Task Scopes), Nhiệm vụ phục vụ khách (Guest Work Tasks/Events/Evidence) & Hội thoại
---   6. Đợt 5 & Đợt 6: Đánh giá sao nhân viên, Chấm điểm KPI 100 điểm, Chiến dịch khuyến mãi (Promotions), Báo giá (Quotes) & Sổ quyền lợi (Benefit Ledger)
+--   6. Đợt 5 & Đợt 6: Đánh giá sao nhân viên, Chấm điểm KPI lễ tân theo 4 tiêu chí, Chiến dịch khuyến mãi (Promotions), Báo giá (Quotes) & Sổ quyền lợi (Benefit Ledger)
 --   7. Online Extensions & 32 Hospitality Gaps: Phòng vật lý (Room Units & Stay Slots), Buồng phòng (Housekeeping), Bảo trì (Blocks/Stop-Sell),
 --      Sự cố phòng (Room Incidents), Bảng giá động (Rate Plans & Calendar), Đổi lịch/hạng phòng (Booking Amendments), Sổ tiền (Folios/Entries/Settlements),
 --      Kiểm toán đêm (Night Audit), Chứng từ (Documents), Pre-check-in Online, Thông báo đa kênh (Notifications), Voucher, Đồng bộ OTA & Waitlist
@@ -292,6 +292,7 @@ CREATE TABLE IF NOT EXISTS `rooms` (
     `check_out_time` time NOT NULL DEFAULT '12:00:00',
     `max_adults` tinyint unsigned NOT NULL DEFAULT '2',
     `max_children` tinyint unsigned NOT NULL DEFAULT '0',
+    `max_guests` tinyint unsigned DEFAULT NULL,
     `total_rooms` smallint unsigned NOT NULL DEFAULT '1',
     `available_rooms` smallint unsigned NOT NULL DEFAULT '1',
     `bed_count` tinyint unsigned NOT NULL DEFAULT '1',
@@ -383,8 +384,6 @@ CREATE TABLE IF NOT EXISTS `bookings` (
     `handled_by` bigint unsigned DEFAULT NULL,
     `assignment_type` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'AUTO',
     `assignment_note` text COLLATE utf8mb4_unicode_ci,
-    `booking_source` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'WEBSITE',
-    `created_by_staff_id` bigint unsigned DEFAULT NULL,
     `reassigned_at` datetime DEFAULT NULL,
     `reassigned_by` bigint unsigned DEFAULT NULL,
     `contact_name` varchar(150) COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -593,6 +592,8 @@ CREATE TABLE IF NOT EXISTS `booking_cancellation_requests` (
     `booking_id` bigint unsigned NOT NULL,
     `requested_by` bigint unsigned NOT NULL,
     `requester_type` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'CUSTOMER',
+    `scope` varchar(10) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'FULL',
+    `room_incident_id` bigint unsigned DEFAULT NULL,
     `reason` text COLLATE utf8mb4_unicode_ci NOT NULL,
     `status` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'PENDING',
     `reviewed_by` bigint unsigned DEFAULT NULL,
@@ -605,6 +606,62 @@ CREATE TABLE IF NOT EXISTS `booking_cancellation_requests` (
     KEY `idx_bcr_booking_id` (`booking_id`),
     KEY `idx_bcr_status` (`status`),
     KEY `idx_bcr_requested_by` (`requested_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Các vé (VE001..VE00N) nằm trong yêu cầu hủy và sổ lệnh hoàn tiền (chỉ SETTLED mới là tiền đã về khách)
+CREATE TABLE IF NOT EXISTS booking_cancellation_request_tickets (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  request_id BIGINT UNSIGNED NOT NULL,
+  booking_id BIGINT UNSIGNED NOT NULL,
+  ticket_id BIGINT UNSIGNED NOT NULL,
+  active_ticket_id BIGINT UNSIGNED DEFAULT NULL,
+  ticket_label VARCHAR(20) NOT NULL,
+  ticket_code VARCHAR(64) NOT NULL,
+  room_type_name VARCHAR(150) NOT NULL,
+  refund_amount DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+  status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_cancel_ticket_active (active_ticket_id),
+  UNIQUE KEY uq_cancel_ticket_request (request_id, ticket_id),
+  KEY ix_cancel_ticket_booking (booking_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS booking_refund_orders (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  idempotency_key VARCHAR(160) NOT NULL,
+  request_id BIGINT UNSIGNED DEFAULT NULL,
+  booking_id BIGINT UNSIGNED NOT NULL,
+  payment_id BIGINT UNSIGNED NOT NULL,
+  txn_ref VARCHAR(100) NOT NULL,
+  amount DECIMAL(15,2) NOT NULL,
+  reason VARCHAR(500) DEFAULT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'QUEUED',
+  generation INT UNSIGNED NOT NULL DEFAULT 1,
+  send_count INT UNSIGNED NOT NULL DEFAULT 0,
+  query_count INT UNSIGNED NOT NULL DEFAULT 0,
+  had_unknown_send TINYINT NOT NULL DEFAULT 0,
+  needs_staff TINYINT NOT NULL DEFAULT 0,
+  lease_token VARCHAR(40) DEFAULT NULL,
+  lease_until DATETIME DEFAULT NULL,
+  next_attempt_at DATETIME DEFAULT NULL,
+  last_sent_at DATETIME DEFAULT NULL,
+  provider_ref VARCHAR(100) DEFAULT NULL,
+  gateway_response_code VARCHAR(10) DEFAULT NULL,
+  gateway_status VARCHAR(10) DEFAULT NULL,
+  accepted_at DATETIME DEFAULT NULL,
+  settled_at DATETIME DEFAULT NULL,
+  settled_by BIGINT UNSIGNED DEFAULT NULL,
+  staff_note VARCHAR(500) DEFAULT NULL,
+  last_error VARCHAR(500) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_refund_order_idempotency (idempotency_key),
+  KEY ix_refund_order_request (request_id),
+  KEY ix_refund_order_payment (payment_id, status),
+  KEY ix_refund_order_due (status, next_attempt_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ====================================================================================================
@@ -1244,6 +1301,40 @@ CREATE TABLE IF NOT EXISTS `booking_assignment_incidents` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------------------------------
+-- Bảng 46a: BOOKING_SUPPORT_STAFF - Nhân viên được cử hỗ trợ người phụ trách chính của đơn trên 3 vé
+-- ----------------------------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `booking_support_staff` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    `booking_id` bigint unsigned NOT NULL,
+    `hotel_id` bigint unsigned NOT NULL,
+    `staff_user_id` bigint unsigned NOT NULL,
+    `status` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ACTIVE' COMMENT 'ACTIVE, ENDED',
+    `assigned_by` bigint unsigned DEFAULT NULL COMMENT 'NULL = hệ thống tự cử',
+    `reason` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    `assigned_at` datetime NOT NULL,
+    `ended_at` datetime DEFAULT NULL,
+    `ended_reason` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    KEY `ix_support_staff_booking` (`booking_id`,`status`),
+    KEY `ix_support_staff_user` (`staff_user_id`,`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------------------------------
+-- Bảng 46b: BOOKING_TICKET_SERVICE_STAFF - Vé do người hỗ trợ phục vụ lưu trú (vé không có dòng nào là của người phụ trách chính)
+-- ----------------------------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `booking_ticket_service_staff` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    `booking_id` bigint unsigned NOT NULL,
+    `ticket_id` bigint unsigned NOT NULL,
+    `hotel_id` bigint unsigned NOT NULL,
+    `staff_user_id` bigint unsigned NOT NULL,
+    `assigned_by` bigint unsigned DEFAULT NULL,
+    `started_at` datetime NOT NULL,
+    `ended_at` datetime DEFAULT NULL,
+    KEY `ix_ticket_service_booking` (`booking_id`,`ended_at`),
+    KEY `ix_ticket_service_ticket` (`ticket_id`,`ended_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------------------------------
 -- Bảng 47: SCHEMA_MIGRATIONS - Sổ đăng ký phiên bản migration và checksum SHA-256 chống chạy trùng
 -- ----------------------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -1358,7 +1449,7 @@ CREATE TABLE IF NOT EXISTS `booking_coverage_task_scopes` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------------------------------
--- Bảng 52: GUEST_WORK_EVENTS - Nhật ký sự kiện thực thi nhiệm vụ phục vụ khách (append-only, phục vụ tính KPI)
+-- Bảng 52: GUEST_WORK_EVENTS - Nhật ký sự kiện thực thi nhiệm vụ phục vụ khách (append-only)
 -- ----------------------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `guest_work_events` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -1426,11 +1517,11 @@ CREATE TABLE IF NOT EXISTS `guest_messages` (
 
 
 -- ====================================================================================================
--- PHẦN 8E: ĐỢT 5 & ĐỢT 6 - ĐÁNH GIÁ SAO NHÂN VIÊN, HỆ THỐNG KPI 100 ĐIỂM & KHUYẾN MÃI / SỔ QUYỀN LỢI
+-- PHẦN 8E: ĐỢT 5 & ĐỢT 6 - ĐÁNH GIÁ SAO NHÂN VIÊN, KPI LỄ TÂN 4 TIÊU CHÍ & KHUYẾN MÃI / SỔ QUYỀN LỢI
 -- ====================================================================================================
 -- =============================================================================
 -- TRAVELEKE: MIGRATION STAFF KPI & REVIEWS (ĐỢT 5)
--- Hệ thống chấm điểm KPI 100 điểm, đánh giá sao khách hàng & điều chỉnh của Quản lý
+-- KPI lễ tân cộng dồn theo 4 tiêu chí (không điểm sàn, không trần 100) & đánh giá sao khách hàng
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS `guest_staff_reviews` (
@@ -1464,29 +1555,14 @@ CREATE TABLE IF NOT EXISTS `guest_staff_review_revisions` (
   INDEX `ix_revisions_review` (`review_id`, `version`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE IF NOT EXISTS `staff_kpi_policies` (
-  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-  `hotel_id` BIGINT UNSIGNED NULL,
-  `policy_version` VARCHAR(20) NOT NULL DEFAULT 'v1.0',
-  `effective_from` DATETIME NOT NULL,
-  `weights_json` TEXT NOT NULL,
-  `sla_rules_json` TEXT NULL,
-  `min_sample_json` TEXT NULL,
-  `created_by` BIGINT UNSIGNED NULL,
-  `status` VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
-  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
 CREATE TABLE IF NOT EXISTS `staff_kpi_period_scores` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   `hotel_id` BIGINT UNSIGNED NOT NULL,
   `staff_user_id` BIGINT UNSIGNED NOT NULL,
   `period_key` VARCHAR(20) NOT NULL,
-  `policy_version` VARCHAR(20) NOT NULL DEFAULT 'v1.0',
+  `policy_version` VARCHAR(20) NOT NULL DEFAULT 'v2.0',
   `calculation_version` INT UNSIGNED NOT NULL DEFAULT 1,
-  `total_score` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
-  `coverage_ratio` DECIMAL(5,2) NOT NULL DEFAULT 100.00,
+  `total_score` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `sample_count` INT UNSIGNED NOT NULL DEFAULT 0,
   `status` VARCHAR(20) NOT NULL DEFAULT 'DRAFT',
   `source_hash` VARCHAR(64) NULL,
@@ -1505,32 +1581,11 @@ CREATE TABLE IF NOT EXISTS `staff_kpi_metric_scores` (
   `period_score_id` BIGINT UNSIGNED NOT NULL,
   `metric_code` VARCHAR(50) NOT NULL,
   `weight` DECIMAL(5,2) NOT NULL,
-  `eligible` TINYINT(1) NOT NULL DEFAULT 1,
-  `numerator` INT UNSIGNED NOT NULL DEFAULT 0,
-  `denominator` INT UNSIGNED NOT NULL DEFAULT 0,
-  `raw_value` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
-  `score` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
+  `score` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `evidence_count` INT UNSIGNED NOT NULL DEFAULT 0,
-  `no_data_reason` VARCHAR(255) NULL,
   INDEX `ix_metric_period_score` (`period_score_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE IF NOT EXISTS `staff_kpi_adjustments` (
-  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-  `hotel_id` BIGINT UNSIGNED NOT NULL,
-  `staff_user_id` BIGINT UNSIGNED NOT NULL,
-  `period_key` VARCHAR(20) NOT NULL,
-  `metric_code` VARCHAR(50) NOT NULL,
-  `delta` DECIMAL(5,2) NOT NULL,
-  `evidence_ref` VARCHAR(255) NULL,
-  `reason` VARCHAR(255) NOT NULL,
-  `status` VARCHAR(20) NOT NULL DEFAULT 'REQUESTED',
-  `requested_by` BIGINT UNSIGNED NOT NULL,
-  `reviewed_by` BIGINT UNSIGNED NULL,
-  `reviewed_at` DATETIME NULL,
-  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  INDEX `ix_adjustments_staff_period` (`hotel_id`, `staff_user_id`, `period_key`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
 -- =============================================================================
@@ -1554,16 +1609,9 @@ CREATE TABLE IF NOT EXISTS `promotion_campaigns` (
   `stay_end_exclusive_date` VARCHAR(10) NOT NULL COMMENT 'YYYY-MM-DD local hotel date exclusive [start, end)',
   `bookable_start_at` DATETIME NULL,
   `bookable_end_at` DATETIME NULL,
-  `service_start_hour` TINYINT UNSIGNED NULL,
-  `service_end_hour` TINYINT UNSIGNED NULL,
   `discount_type` VARCHAR(30) NOT NULL DEFAULT 'FIXED_AMOUNT',
   `discount_value` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
   `floor_price` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
-  `max_discount_per_night` DECIMAL(15,2) NULL,
-  `max_discount_per_booking` DECIMAL(15,2) NULL,
-  `min_nights` SMALLINT UNSIGNED NOT NULL DEFAULT 1,
-  `min_rooms` SMALLINT UNSIGNED NOT NULL DEFAULT 1,
-  `min_guests` SMALLINT UNSIGNED NOT NULL DEFAULT 1,
   `min_order_amount` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
   `benefit_kind` VARCHAR(40) NOT NULL DEFAULT 'ROOM_PRICE_ADJUSTMENT',
   `existing_bookings_eligible` TINYINT(1) NOT NULL DEFAULT 1,
@@ -1674,6 +1722,86 @@ CREATE TABLE IF NOT EXISTS `booking_benefit_ledger` (
   UNIQUE INDEX `ux_benefit_ledger_idem` (`idempotency_key`),
   INDEX `ix_benefit_ledger_booking` (`booking_id`, `occurred_at`),
   INDEX `ix_benefit_ledger_service_req` (`service_request_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Tiền ví (khoản bù khuyến mãi) khách dùng để giảm hóa đơn của lần đặt phòng sau
+CREATE TABLE IF NOT EXISTS `booking_wallet_usages` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  `booking_id` BIGINT UNSIGNED NOT NULL COMMENT 'Đơn được giảm tiền',
+  `user_id` BIGINT UNSIGNED NOT NULL,
+  `account_id` BIGINT UNSIGNED NOT NULL COMMENT 'Khoản tiền bù trong booking_benefit_accounts',
+  `txn_ref` VARCHAR(100) NOT NULL,
+  `amount` DECIMAL(15,2) NOT NULL,
+  `returned_amount` DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'HELD' COMMENT 'HELD, CAPTURED, RELEASED',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `ix_wallet_usage_booking` (`booking_id`, `status`),
+  INDEX `ix_wallet_usage_user` (`user_id`, `status`),
+  INDEX `ix_wallet_usage_txn` (`txn_ref`),
+  INDEX `ix_wallet_usage_account` (`account_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Phụ thu khách ở thêm vượt số người trên hóa đơn: phiếu đính kèm đơn gốc và từng lần khách trả qua VNPay
+CREATE TABLE IF NOT EXISTS booking_extra_guest_invoices (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  invoice_code VARCHAR(60) NOT NULL,
+  booking_id BIGINT UNSIGNED NOT NULL,
+  hotel_id BIGINT UNSIGNED NOT NULL,
+  user_id BIGINT UNSIGNED NOT NULL,
+  booked_guest_count SMALLINT UNSIGNED NOT NULL,
+  arrived_guest_count SMALLINT UNSIGNED NOT NULL,
+  extra_guest_count SMALLINT UNSIGNED NOT NULL,
+  base_room_id BIGINT UNSIGNED NOT NULL,
+  base_room_name VARCHAR(255) NOT NULL,
+  price_per_night DECIMAL(15,2) NOT NULL,
+  nights SMALLINT UNSIGNED NOT NULL,
+  fee_per_guest DECIMAL(15,2) NOT NULL,
+  total_amount DECIMAL(15,2) NOT NULL,
+  status VARCHAR(30) NOT NULL DEFAULT 'AWAITING_PAYMENT',
+  ticket_guest_counts_json JSON NULL,
+  kind VARCHAR(20) NOT NULL DEFAULT 'CHECK_IN',
+  room_assignments_json JSON NULL,
+  admitted_at DATETIME NULL,
+  admitted_by BIGINT UNSIGNED NULL,
+  note VARCHAR(500) NULL,
+  created_by BIGINT UNSIGNED NOT NULL,
+  created_by_name VARCHAR(255) NULL,
+  paid_at DATETIME NULL,
+  cancelled_by BIGINT UNSIGNED NULL,
+  cancelled_at DATETIME NULL,
+  cancel_reason VARCHAR(500) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_extra_guest_invoice_code (invoice_code),
+  KEY ix_extra_guest_invoice_booking (booking_id, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS booking_extra_guest_payments (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  invoice_id BIGINT UNSIGNED NOT NULL,
+  txn_ref VARCHAR(100) NOT NULL,
+  amount DECIMAL(15,2) NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+  gateway_created_at DATETIME NOT NULL,
+  gateway_expire_at DATETIME NOT NULL,
+  vnp_transaction_no VARCHAR(100) NULL,
+  bank_code VARCHAR(50) NULL,
+  paid_at DATETIME NULL,
+  refund_status VARCHAR(20) NULL,
+  refund_attempt SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  refund_reason VARCHAR(500) NULL,
+  refund_sent_at DATETIME NULL,
+  refund_ref VARCHAR(160) NULL,
+  refund_error VARCHAR(500) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_extra_guest_payment_txn (txn_ref),
+  KEY ix_extra_guest_payment_invoice (invoice_id),
+  KEY ix_extra_guest_payment_status (status, gateway_expire_at),
+  KEY ix_extra_guest_payment_refund (refund_status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- =============================================================================
@@ -2937,16 +3065,6 @@ ON DUPLICATE KEY UPDATE
     status = VALUES(status);
 
 
--- 9.17 Seed Chính Sách Chấm Điểm KPI Mặc Định (Staff KPI Policy v1.0)
-INSERT INTO staff_kpi_policies (hotel_id, policy_version, effective_from, weights_json, sla_rules_json, min_sample_json, status)
-SELECT NULL, 'v1.0', '2026-01-01 00:00:00',
-       '{"CHECKIN_ON_TIME":20,"CHECKOUT_ON_TIME":15,"SERVICE_SLA":25,"GUEST_REVIEW":25,"EVIDENCE_COMPLIANCE":15}',
-       '{"PRE_ARRIVAL_RESPONSE_MIN":30,"SERVICE_RESPONSE_MIN":15,"SERVICE_RESOLUTION_MIN":45}',
-       '{"MIN_TASKS":3,"MIN_REVIEWS":1}',
-       'ACTIVE'
-FROM DUAL
-WHERE NOT EXISTS (SELECT 1 FROM staff_kpi_policies WHERE hotel_id IS NULL AND policy_version = 'v1.0');
-
 -- 9.18 Seed Cấu Hình Vận Hành Khách Sạn Mặc Định (Hotel Business Settings) Cho Tất Cả Khách Sạn
 INSERT IGNORE INTO hotel_business_settings (
     hotel_id, iana_timezone, locale, currency, cutoff_time,
@@ -3009,6 +3127,24 @@ BEGIN
         ALTER TABLE `rooms` ADD COLUMN `service_tier` VARCHAR(20) NOT NULL DEFAULT 'STANDARD' AFTER `description`;
     END IF;
 
+    -- Bảng rooms, booking_extra_guest_invoices: sức chứa tối đa và khách tới ở thêm giữa kỳ
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rooms' AND COLUMN_NAME = 'max_guests') THEN
+        ALTER TABLE `rooms` ADD COLUMN `max_guests` TINYINT UNSIGNED NULL AFTER `max_children`;
+    END IF;
+    UPDATE `rooms` SET `max_guests` = `max_adults` + `max_children` WHERE `max_guests` IS NULL;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_extra_guest_invoices' AND COLUMN_NAME = 'kind') THEN
+        ALTER TABLE `booking_extra_guest_invoices` ADD COLUMN `kind` VARCHAR(20) NOT NULL DEFAULT 'CHECK_IN';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_extra_guest_invoices' AND COLUMN_NAME = 'room_assignments_json') THEN
+        ALTER TABLE `booking_extra_guest_invoices` ADD COLUMN `room_assignments_json` JSON NULL;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_extra_guest_invoices' AND COLUMN_NAME = 'admitted_at') THEN
+        ALTER TABLE `booking_extra_guest_invoices` ADD COLUMN `admitted_at` DATETIME NULL;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_extra_guest_invoices' AND COLUMN_NAME = 'admitted_by') THEN
+        ALTER TABLE `booking_extra_guest_invoices` ADD COLUMN `admitted_by` BIGINT UNSIGNED NULL;
+    END IF;
+
     -- 3. Bảng room_services: cột room_type_id và max_quantity
     IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'room_services' AND COLUMN_NAME = 'room_type_id') THEN
         ALTER TABLE `room_services` ADD COLUMN `room_type_id` BIGINT UNSIGNED NULL AFTER `hotel_id`;
@@ -3045,21 +3181,29 @@ BEGIN
     END IF;
     ALTER TABLE `booking_status_logs` MODIFY COLUMN `changed_by` BIGINT UNSIGNED NULL;
 
-    -- 7. Bảng bookings: toàn bộ cột phân công, hiện diện No-Show, nguồn đặt phòng, version & idempotency
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_cancellation_requests' AND COLUMN_NAME = 'scope') THEN
+        ALTER TABLE `booking_cancellation_requests` ADD COLUMN `scope` VARCHAR(10) NOT NULL DEFAULT 'FULL' AFTER `requester_type`;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'booking_cancellation_requests' AND COLUMN_NAME = 'room_incident_id') THEN
+        ALTER TABLE `booking_cancellation_requests` ADD COLUMN `room_incident_id` BIGINT UNSIGNED DEFAULT NULL AFTER `scope`;
+    END IF;
+
+    -- 7. Bảng bookings: toàn bộ cột phân công, hiện diện No-Show, version & idempotency
     IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings' AND COLUMN_NAME = 'assignment_type') THEN
         ALTER TABLE `bookings` ADD COLUMN `assignment_type` VARCHAR(20) NOT NULL DEFAULT 'AUTO' AFTER `handled_by`;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings' AND COLUMN_NAME = 'assignment_note') THEN
         ALTER TABLE `bookings` ADD COLUMN `assignment_note` TEXT NULL AFTER `assignment_type`;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings' AND COLUMN_NAME = 'booking_source') THEN
-        ALTER TABLE `bookings` ADD COLUMN `booking_source` VARCHAR(30) NOT NULL DEFAULT 'WEBSITE' AFTER `assignment_note`;
+    -- Mọi đơn đều đặt online: bỏ hẳn 2 cột phục vụ đơn tại quầy / qua điện thoại (WALK_IN / PHONE)
+    IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings' AND COLUMN_NAME = 'booking_source') THEN
+        ALTER TABLE `bookings` DROP COLUMN `booking_source`;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings' AND COLUMN_NAME = 'created_by_staff_id') THEN
-        ALTER TABLE `bookings` ADD COLUMN `created_by_staff_id` BIGINT UNSIGNED NULL AFTER `booking_source`;
+    IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings' AND COLUMN_NAME = 'created_by_staff_id') THEN
+        ALTER TABLE `bookings` DROP COLUMN `created_by_staff_id`;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings' AND COLUMN_NAME = 'reassigned_at') THEN
-        ALTER TABLE `bookings` ADD COLUMN `reassigned_at` DATETIME NULL AFTER `created_by_staff_id`;
+        ALTER TABLE `bookings` ADD COLUMN `reassigned_at` DATETIME NULL AFTER `assignment_note`;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings' AND COLUMN_NAME = 'reassigned_by') THEN
         ALTER TABLE `bookings` ADD COLUMN `reassigned_by` BIGINT UNSIGNED NULL AFTER `reassigned_at`;

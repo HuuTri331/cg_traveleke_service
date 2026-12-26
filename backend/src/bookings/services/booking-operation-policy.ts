@@ -1,6 +1,7 @@
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { coverageAllows, findCoverage } from '../../booking-coverage/coverage-policy';
+import { isActiveSupportStaff } from '../../large-order-support/large-order-support.policy';
 import { Booking } from '../entities/booking.entity';
 import { BookingHold, BookingHoldStatus } from '../../inventory/entities/booking-hold.entity';
 import {
@@ -13,7 +14,14 @@ import { PaymentTransaction, PaymentTransactionStatus } from '../../payments/ent
 export { coverageAllows };
 
 export interface BookingOperatorAuthorization {
-  mode: 'ADMIN' | 'CUSTOMER' | 'MANAGER' | 'PRIMARY_HANDLER' | 'COVERAGE_GRANT' | 'ASSIGNED_TASK';
+  mode:
+    | 'ADMIN'
+    | 'CUSTOMER'
+    | 'MANAGER'
+    | 'PRIMARY_HANDLER'
+    | 'SUPPORT_STAFF'
+    | 'COVERAGE_GRANT'
+    | 'ASSIGNED_TASK';
   hotelId: string;
   coverageGrantId: string | null;
 }
@@ -81,14 +89,10 @@ export async function assertCommittedEntitlement(em: EntityManager, booking: Boo
   ) {
     throw new ConflictException('Booking chưa có quyền phòng COMMITTED khớp số lượng và kỳ lưu trú. Cần đối soát.');
   }
-  if (!booking.bookingSource || booking.bookingSource === 'WEBSITE') {
-    const paid = await em.getRepository(PaymentTransaction).findOne({
-      where: { bookingId: booking.id, status: PaymentTransactionStatus.PAID },
-    });
-    if (!paid) throw new ConflictException('Booking website chưa xác nhận thanh toán PAID.');
-  } else {
-    throw new ConflictException('Hệ thống chỉ hỗ trợ thủ tục nhận phòng cho đơn đặt phòng trực tuyến đã thanh toán.');
-  }
+  const paid = await em.getRepository(PaymentTransaction).findOne({
+    where: { bookingId: booking.id, status: PaymentTransactionStatus.PAID },
+  });
+  if (!paid) throw new ConflictException('Đơn đặt phòng chưa xác nhận thanh toán PAID.');
 }
 
 /** Same hotel is necessary, not sufficient. No catch/fallback grants access. */
@@ -162,6 +166,10 @@ export async function assertBookingOperator(
         mode === 'BOOKING_TASKS' ||
         (taskType && mode === 'TASK_TYPES' && coverageAllows(parsedTypes, taskType))
       ) {
+        // Ủy quyền chỉ thay thế người phụ trách chính, không loại người đang được cử hỗ trợ đơn nhiều vé.
+        if (await isActiveSupportStaff(em, booking.id, actor.id)) {
+          return { mode: 'SUPPORT_STAFF', hotelId, coverageGrantId: null };
+        }
         throw new ForbiddenException(
           'COVERED_BY_OTHER_STAFF: Đơn đặt phòng đang trong thời gian ủy quyền cho nhân sự B xử lý, chủ đơn không được phép thao tác chồng quyền.',
         );
@@ -197,6 +205,10 @@ export async function assertBookingOperator(
         coverageGrantId: task.coverageGrantId ? String(task.coverageGrantId) : null,
       };
     }
+  }
+  // Đơn trên 3 vé: người hỗ trợ làm được mọi thao tác phục vụ, người phụ trách chính vẫn giữ nguyên quyền.
+  if (await isActiveSupportStaff(em, booking.id, actor.id)) {
+    return { mode: 'SUPPORT_STAFF', hotelId, coverageGrantId: null };
   }
   throw new ForbiddenException('Cần là người phụ trách, quản lý hoặc có ủy quyền đúng phạm vi.');
 }

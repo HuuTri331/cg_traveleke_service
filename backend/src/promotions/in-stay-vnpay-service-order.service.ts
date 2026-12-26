@@ -7,9 +7,11 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
   forwardRef,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { randomBytes } from 'node:crypto';
 import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
 import {
@@ -232,6 +234,13 @@ interface InternalStoredInvoiceRecord extends InStayServiceInvoiceDto {
   benefitDeductions: Array<{ accountId: string; amount: number }>;
 }
 
+const PAYMENT_MINUTES = 20;
+/** Khách có thể trả đúng phút cuối, kết quả VNPay về muộn hơn giờ hết hạn một chút. */
+const LATE_RESULT_GRACE_MS = 5 * 60 * 1000;
+
+const isSettled = (invoice: { paymentStatus: string }) =>
+  invoice.paymentStatus === 'PAID' || invoice.paymentStatus === 'REFUNDED';
+
 const TERMINAL_NON_STAY_BOOKING_STATUSES = new Set<string>([
   BookingStatus.PAYMENT_PENDING,
   BookingStatus.PAYMENT_FAILED,
@@ -259,6 +268,8 @@ const TERMINAL_NON_STAY_BOOKING_STATUSES = new Set<string>([
  *   + Khi lễ tân nhấn xác nhận trên Dashboard -> chuyển sang `READY_TO_SERVE` (Sẵn sàng đáp ứng).
  * - Nếu hóa đơn dịch vụ đã thanh toán bị hủy trước khi hoàn tất -> gọi `RefundService.processRefund`
  *   hoàn tiền thật qua cổng VNPay + hoàn lại ngân sách KM & số dư ưu đãi.
+ * - Mỗi lần mua là một hóa đơn riêng, mã riêng, luôn bắt đầu ở "chờ thanh toán". Trạng thái chỉ đổi theo
+ *   kết quả VNPay của chính mã đó; hóa đơn đã trả tiền được khóa, chỉ còn xem, xác nhận phục vụ hoặc hoàn tiền.
  */
 @Injectable()
 export class InStayVnpayServiceOrderService {
@@ -356,7 +367,8 @@ export class InStayVnpayServiceOrderService {
       `);
       this.tableEnsured = true;
       return true;
-    } catch {
+    } catch (err) {
+      this.logger.error(`Không mở được bảng hóa đơn dịch vụ: ${String(err)}`);
       return false;
     }
   }
@@ -508,9 +520,7 @@ export class InStayVnpayServiceOrderService {
   }
 
   private buildServiceTxnRef(bookingId: string | number): string {
-    const ts36 = Date.now().toString(36).toUpperCase();
-    const rand = Math.floor(1000 + Math.random() * 9000);
-    return `SRV-${bookingId}-${ts36}-${rand}`;
+    return `SRV-${bookingId}-${randomBytes(6).toString('hex').toUpperCase()}`;
   }
 
   private async assertCanAccessBooking(
@@ -777,6 +787,46 @@ export class InStayVnpayServiceOrderService {
       });
   }
 
+  /** Số dư dùng được cho hóa đơn này, đã trừ phần các hóa đơn khác đang chờ khách trả VNPay giữ chỗ. */
+  private async availableBenefitBalance(
+    em: EntityManager,
+    booking: Booking,
+    invoiceId?: string,
+  ): Promise<number> {
+    const accounts = await this.loadUsableServiceBenefitAccounts(em, booking, Boolean(invoiceId));
+    const balance = accounts.reduce(
+      (sum, acc) => sum + Math.max(0, Math.round(Number(acc.availableAmount || 0))),
+      0,
+    );
+    if (balance <= 0) return 0;
+
+    const openAfter = new Date(Date.now() - LATE_RESULT_GRACE_MS);
+    let held: number;
+    if (await this.usesDatabase()) {
+      const [row] = await this.dataSource.query(
+        `SELECT COALESCE(SUM(benefit_balance_applied), 0) AS held
+         FROM in_stay_service_invoices
+         WHERE user_id = ? AND hotel_id = ? AND id <> ?
+           AND payment_status = 'PAYMENT_PENDING' AND gateway_expire_at > ?`,
+        [booking.userId, booking.hotelId, invoiceId || 0, openAfter],
+      );
+      held = Number(row?.held || 0);
+    } else {
+      held = [...this.memoryStore.values()]
+        .filter(
+          (r) =>
+            r.id !== invoiceId &&
+            r.userId === String(booking.userId) &&
+            r.hotelId === String(booking.hotelId) &&
+            r.paymentStatus === 'PAYMENT_PENDING' &&
+            r.gatewayExpireAt !== null &&
+            new Date(r.gatewayExpireAt) > openAfter,
+        )
+        .reduce((sum, r) => sum + r.benefitBalanceApplied, 0);
+    }
+    return Math.max(0, balance - Math.round(held));
+  }
+
   private async computeRemainingFreeTierQuota(params: {
     em: EntityManager;
     booking: Booking;
@@ -911,15 +961,7 @@ export class InStayVnpayServiceOrderService {
       hasRemainingCampaignBudget(c, 1),
     );
 
-    const usableAccounts = await this.loadUsableServiceBenefitAccounts(
-      em,
-      booking,
-      false,
-    );
-    const customerAvailableServiceBalance = usableAccounts.reduce(
-      (s, a) => s + Math.max(0, Math.round(Number(a.availableAmount || 0))),
-      0,
-    );
+    const customerAvailableServiceBalance = await this.availableBenefitBalance(em, booking);
 
     let hotelName: string | null = null;
     if (typeof em?.query === 'function') {
@@ -1268,15 +1310,7 @@ export class InStayVnpayServiceOrderService {
       totalGross - totalDirectDiscount,
     );
 
-    const usableAccounts = await this.loadUsableServiceBenefitAccounts(
-      em,
-      booking,
-      false,
-    );
-    const availableCustomerServiceBalance = usableAccounts.reduce(
-      (s, a) => s + Math.max(0, Math.round(Number(a.availableAmount || 0))),
-      0,
-    );
+    const availableCustomerServiceBalance = await this.availableBenefitBalance(em, booking);
 
     const benefitBalanceApplied = Boolean(input.useBenefitBalance)
       ? Math.min(availableCustomerServiceBalance, amountAfterDirectPromotion)
@@ -1324,12 +1358,21 @@ export class InStayVnpayServiceOrderService {
     return await this.computeOrderPreviewInternal(em, booking, input);
   }
 
-  private async saveNewInvoiceRecord(
+  /** Bộ nhớ tạm chỉ dùng khi không có database; có database mà lỗi thì dừng, không giữ hóa đơn ngoài database. */
+  private async usesDatabase(): Promise<boolean> {
+    if (!this.hasRealSqlEngine()) return false;
+    if (await this.ensureTable()) return true;
+    throw new ServiceUnavailableException(
+      'Hệ thống hóa đơn dịch vụ đang gián đoạn. Vui lòng thử lại sau ít phút.',
+    );
+  }
+
+  private async insertInvoice(
+    em: EntityManager,
     rec: Omit<InternalStoredInvoiceRecord, 'id'>,
-  ): Promise<InternalStoredInvoiceRecord> {
-    const sqlReady = await this.ensureTable();
-    if (sqlReady) {
-      const result: any = await this.dataSource.query(
+  ): Promise<void> {
+    if (await this.usesDatabase()) {
+      await em.query(
         `INSERT INTO in_stay_service_invoices (
           invoice_code, txn_ref, attempt_no, booking_id, booking_code,
           hotel_id, user_id, ticket_id, ticket_code, room_type_id,
@@ -1364,24 +1407,44 @@ export class InStayVnpayServiceOrderService {
           JSON.stringify(rec.benefitDeductions || []),
         ],
       );
-      const insertedId = String(result?.insertId || this.memorySeq++);
-      const loaded = await this.findRecordById(insertedId);
-      if (loaded) return loaded;
+      return;
     }
-
     const memId = String(this.memorySeq++);
-    const stored: InternalStoredInvoiceRecord = { ...rec, id: memId };
-    this.memoryStore.set(memId, stored);
-    return stored;
+    this.memoryStore.set(memId, { ...rec, id: memId });
   }
 
-  private async updateInvoiceRecord(
-    rec: InternalStoredInvoiceRecord,
-  ): Promise<InternalStoredInvoiceRecord> {
+  private async lockInvoice(em: EntityManager, id: string): Promise<InternalStoredInvoiceRecord> {
+    const row = (await this.usesDatabase())
+      ? (await em.query(`SELECT * FROM in_stay_service_invoices WHERE id = ? FOR UPDATE`, [id]))[0]
+      : this.memoryStore.get(String(id));
+    if (!row) throw new NotFoundException(`Không tìm thấy hóa đơn dịch vụ #${id}`);
+    return this.mapDbRowToRecord(row);
+  }
+
+  /**
+   * Mọi thay đổi trên một hóa đơn đều khóa đúng dòng của nó và đọc lại trạng thái mới nhất trước khi ghi,
+   * nên không thể ghi đè hóa đơn đã trả tiền bằng dữ liệu cũ. `change` trả về false là không đổi gì.
+   */
+  private async changeInvoice(
+    id: string,
+    change: (record: InternalStoredInvoiceRecord, em: EntityManager) => Promise<boolean> | boolean,
+  ): Promise<{ record: InternalStoredInvoiceRecord; changed: boolean }> {
+    await this.usesDatabase();
+    const changed = await this.dataSource.transaction(async (em) => {
+      const record = await this.lockInvoice(em, id);
+      if (!(await change(record, em))) return false;
+      await this.writeInvoice(em, record);
+      return true;
+    });
+    const record = await this.findRecordById(id);
+    if (!record) throw new NotFoundException(`Không tìm thấy hóa đơn dịch vụ #${id}`);
+    return { record, changed };
+  }
+
+  private async writeInvoice(em: EntityManager, rec: InternalStoredInvoiceRecord): Promise<void> {
     rec.updatedAt = new Date().toISOString();
-    const sqlReady = await this.ensureTable();
-    if (sqlReady && !this.memoryStore.has(rec.id)) {
-      await this.dataSource.query(
+    if (await this.usesDatabase()) {
+      await em.query(
         `UPDATE in_stay_service_invoices
          SET txn_ref = ?,
              attempt_no = ?,
@@ -1440,12 +1503,9 @@ export class InStayVnpayServiceOrderService {
           rec.id,
         ],
       );
-      const reloaded = await this.findRecordById(rec.id);
-      if (reloaded) return reloaded;
+      return;
     }
-
     this.memoryStore.set(rec.id, { ...rec });
-    return rec;
   }
 
   private async findRecordById(
@@ -1532,25 +1592,30 @@ export class InStayVnpayServiceOrderService {
     if (!booking) {
       throw new NotFoundException(`Không tìm thấy đơn đặt phòng #${bookingId}`);
     }
-    const em = this.bookingRepo.manager;
-    await this.assertCanAccessBooking(em, booking, actor);
+    await this.assertCanAccessBooking(this.bookingRepo.manager, booking, actor);
 
-    const preview = await this.computeOrderPreviewInternal(em, booking, input);
-    const now = new Date();
-    const invoiceCode = `SVC-${booking.bookingCode}-${now.getTime().toString().slice(-6)}`;
     const txnRef = this.buildServiceTxnRef(booking.id);
+    const invoiceCode = `SVC-${booking.bookingCode}-${txnRef.split('-').pop()}`;
+    const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+    await this.usesDatabase();
 
-    // Trường hợp chuẩn: có số tiền cần thanh toán -> Mở cổng VNPay online!
-    if (preview.finalPayableAmount > 0) {
-      const { paymentUrl, paymentCutoffAt } = this.vnpayService.buildPaymentUrl({
-        txnRef,
-        amount: preview.finalPayableAmount,
-        orderInfo: `Thanh toan dich vu phong ${invoiceCode} don ${booking.bookingCode}`,
-        ipAddr: clientIp || '127.0.0.1',
-        cutoffMinutes: 20,
-      });
+    const payment = await this.dataSource.transaction(async (em) => {
+      // Khóa số dư trước khi báo giá: hai hóa đơn mở cùng lúc không được cùng tính trên một khoản số dư
+      if (input.useBenefitBalance) await this.loadUsableServiceBenefitAccounts(em, booking, true);
+      const preview = await this.computeOrderPreviewInternal(em, booking, input);
+      const session =
+        preview.finalPayableAmount > 0
+          ? this.vnpayService.buildPaymentUrl({
+              txnRef,
+              amount: preview.finalPayableAmount,
+              orderInfo: `Thanh toan dich vu phong ${invoiceCode} don ${booking.bookingCode}`,
+              ipAddr: clientIp || '127.0.0.1',
+              cutoffMinutes: PAYMENT_MINUTES,
+              createDate: now,
+            })
+          : null;
 
-      const saved = await this.saveNewInvoiceRecord({
+      await this.insertInvoice(em, {
         invoiceCode,
         txnRef,
         attemptNo: 1,
@@ -1573,7 +1638,7 @@ export class InStayVnpayServiceOrderService {
         vnpTransactionNo: null,
         bankCode: null,
         paidAt: null,
-        gatewayExpireAt: paymentCutoffAt.toISOString(),
+        gatewayExpireAt: session ? session.paymentCutoffAt.toISOString() : null,
         serviceRequestIds: [],
         benefitDeductions: [],
         note: input.note?.trim() || null,
@@ -1591,73 +1656,47 @@ export class InStayVnpayServiceOrderService {
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
       });
+      return session;
+    });
 
+    const saved = await this.findRecordByTxnRef(txnRef);
+    if (!saved) throw new ConflictException('Chưa lưu được hóa đơn dịch vụ. Vui lòng thử lại.');
+
+    if (payment) {
       return {
         requiresVnpayRedirect: true,
-        paymentUrl,
-        paymentCutoffAt: paymentCutoffAt.toISOString(),
+        paymentUrl: payment.paymentUrl,
+        paymentCutoffAt: payment.paymentCutoffAt.toISOString(),
         txnRef,
         invoice: this.stripInternalFields(saved),
       };
     }
 
-    // Trường hợp khách dùng 100% số dư ưu đãi đã có (finalPayableAmount === 0):
-    // Vẫn tạo hóa đơn ở trạng thái AWAITING_RECEPTION_CONFIRMATION (KHÔNG tự ý CONFIRMED trước khi lễ tân xác nhận)
-    const draft = await this.saveNewInvoiceRecord({
-      invoiceCode,
-      txnRef,
-      attemptNo: 1,
-      bookingId: String(booking.id),
-      bookingCode: booking.bookingCode,
-      hotelId: String(booking.hotelId),
-      userId: String(booking.userId),
-      ticketId: preview.ticketId,
-      ticketCode: null,
-      roomTypeId: preview.roomTypeId,
-      roomTypeName: preview.roomTypeName,
-      roomNumber: preview.roomNumber,
-      items: preview.items,
-      grossAmount: preview.grossAmount,
-      directDiscountAmount: preview.directDiscountAmount,
-      benefitBalanceApplied: preview.benefitBalanceApplied,
-      finalPayableAmount: 0,
-      paymentStatus: 'PAYMENT_PENDING',
-      orderStatus: 'PAYMENT_PENDING',
-      vnpTransactionNo: null,
-      bankCode: null,
-      paidAt: null,
-      gatewayExpireAt: null,
-      serviceRequestIds: [],
-      benefitDeductions: [],
-      note: input.note?.trim() || null,
-      confirmedBy: null,
-      confirmedByName: null,
-      confirmedAt: null,
-      confirmNote: null,
-      cancelledBy: null,
-      cancelledByName: null,
-      cancelledAt: null,
-      cancelReason: null,
-      refundAmount: 0,
-      refundProviderRef: null,
-      emailSentAt: null,
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-    });
-
-    const finalized = await this.finalizePaidInvoiceInternal(draft, booking, {
-      vnpTransactionNo: `PROMO_BAL_${invoiceCode}`,
-      bankCode: 'PROMO_CREDIT',
-      paidAt: now,
-    });
-
-    return {
-      requiresVnpayRedirect: false,
-      paymentUrl: null,
-      paymentCutoffAt: null,
-      txnRef,
-      invoice: this.stripInternalFields(finalized),
-    };
+    // Khách dùng số dư ưu đãi trả hết: chỉ thành đã thanh toán khi trừ đủ số dư, và vẫn chờ lễ tân xác nhận
+    try {
+      const finalized = await this.finalizePaidInvoiceInternal(saved, booking, {
+        vnpTransactionNo: `PROMO_BAL_${invoiceCode}`,
+        bankCode: 'PROMO_CREDIT',
+        paidAt: now,
+      });
+      return {
+        requiresVnpayRedirect: false,
+        paymentUrl: null,
+        paymentCutoffAt: null,
+        txnRef,
+        invoice: this.stripInternalFields(finalized),
+      };
+    } catch (err) {
+      await this.changeInvoice(saved.id, (record) => {
+        if (isSettled(record)) return false;
+        record.paymentStatus = 'CANCELLED_UNPAID';
+        record.orderStatus = 'CANCELLED';
+        record.cancelledAt = new Date().toISOString();
+        record.cancelReason = 'Không trừ được số dư ưu đãi';
+        return true;
+      });
+      throw err;
+    }
   }
 
   /**
@@ -1669,7 +1708,7 @@ export class InStayVnpayServiceOrderService {
    * - Phát sự kiện Realtime lên Dashboard Lễ tân & Quản lý
    */
   private async finalizePaidInvoiceInternal(
-    record: InternalStoredInvoiceRecord,
+    invoice: InternalStoredInvoiceRecord,
     booking: Booking,
     gatewayMeta: {
       vnpTransactionNo: string | null;
@@ -1677,14 +1716,16 @@ export class InStayVnpayServiceOrderService {
       paidAt: Date;
     },
   ): Promise<InternalStoredInvoiceRecord> {
-    if (record.paymentStatus === 'PAID') {
-      return record;
-    }
-
     const benefitDeductions: Array<{ accountId: string; amount: number }> = [];
     const createdReqIds: number[] = [];
 
-    await this.dataSource.transaction(async (em) => {
+    const { record, changed } = await this.changeInvoice(invoice.id, async (record, em) => {
+      if (isSettled(record)) return false;
+      if (record.txnRef !== invoice.txnRef) {
+        throw new ConflictException(
+          `Hóa đơn ${record.invoiceCode} đã chuyển sang mã giao dịch khác, không nhận kết quả của ${invoice.txnRef}.`,
+        );
+      }
       // 1. Trừ ngân sách các chương trình khuyến mãi đã giảm trực tiếp trên từng dòng dịch vụ
       for (const line of record.items) {
         if (line.appliedCampaign && line.directDiscountAmount > 0) {
@@ -1840,6 +1881,16 @@ export class InStayVnpayServiceOrderService {
           actualBalanceDeducted += deduct;
           leftToCover -= deduct;
         }
+        if (leftToCover > 0) {
+          if (record.finalPayableAmount <= 0) {
+            throw new ConflictException(
+              'Số dư ưu đãi vừa được dùng cho đơn khác nên không còn đủ. Vui lòng đặt lại để thanh toán qua VNPay.',
+            );
+          }
+          this.logger.warn(
+            `Hóa đơn ${record.invoiceCode} chỉ trừ được ${actualBalanceDeducted}/${record.benefitBalanceApplied}đ số dư ưu đãi.`,
+          );
+        }
         record.benefitBalanceApplied = actualBalanceDeducted;
       }
 
@@ -1863,15 +1914,21 @@ export class InStayVnpayServiceOrderService {
           em,
         );
       }
-    });
 
-    record.paymentStatus = 'PAID';
-    record.orderStatus = 'AWAITING_RECEPTION_CONFIRMATION';
-    record.vnpTransactionNo = gatewayMeta.vnpTransactionNo;
-    record.bankCode = gatewayMeta.bankCode;
-    record.paidAt = gatewayMeta.paidAt.toISOString();
-    record.serviceRequestIds = createdReqIds;
-    record.benefitDeductions = benefitDeductions;
+      record.paymentStatus = 'PAID';
+      record.orderStatus = 'AWAITING_RECEPTION_CONFIRMATION';
+      record.vnpTransactionNo = gatewayMeta.vnpTransactionNo;
+      record.bankCode = gatewayMeta.bankCode;
+      record.paidAt = gatewayMeta.paidAt.toISOString();
+      record.serviceRequestIds = createdReqIds;
+      record.benefitDeductions = benefitDeductions;
+      record.cancelledBy = null;
+      record.cancelledByName = null;
+      record.cancelledAt = null;
+      record.cancelReason = null;
+      return true;
+    });
+    if (!changed) return record;
 
     // 4. Gửi Gmail thông báo đặt hàng dịch vụ trả phí thành công kèm lời cảm ơn tới email đăng ký của khách hàng
     const recipientInfo = await this.lookupRecipientAndHotel(booking);
@@ -1899,6 +1956,7 @@ export class InStayVnpayServiceOrderService {
       paidAt: gatewayMeta.paidAt,
     };
 
+    let emailSent = false;
     if (this.reliableEmailService && recipientInfo.email) {
       const dispatchRes = await this.reliableEmailService
         .enqueueOrSendOnce({
@@ -1910,22 +1968,19 @@ export class InStayVnpayServiceOrderService {
           payload: servicePaidEmailPayload,
         })
         .catch(() => ({ delivered: false }));
-      if (dispatchRes.delivered) {
-        record.emailSentAt = new Date().toISOString();
-      }
+      emailSent = Boolean(dispatchRes.delivered);
     } else if (this.mailService && recipientInfo.email) {
-      const sent = await this.mailService
-        .sendInStayServiceOrderPaidEmail(
-          recipientInfo.email,
-          servicePaidEmailPayload,
-        )
-        .catch(() => false);
-      if (sent) {
-        record.emailSentAt = new Date().toISOString();
-      }
+      emailSent = Boolean(
+        await this.mailService
+          .sendInStayServiceOrderPaidEmail(recipientInfo.email, servicePaidEmailPayload)
+          .catch(() => false),
+      );
     }
 
-    const updated = await this.updateInvoiceRecord(record);
+    const { record: updated } = await this.changeInvoice(record.id, (current) => {
+      if (emailSent) current.emailSentAt = new Date().toISOString();
+      return emailSent;
+    });
 
     // 5. Thông báo Realtime tức thì lên Dashboard Lễ tân & Quản lý + Khách hàng
     if (this.realtimeGateway) {
@@ -2059,12 +2114,19 @@ export class InStayVnpayServiceOrderService {
       return { RspCode: '00', Message: 'Confirm Success' };
     }
 
-    record.paymentStatus = 'PAYMENT_FAILED';
-    record.orderStatus = 'PAYMENT_FAILED';
-    record.vnpTransactionNo = vnpTransactionNo;
-    record.bankCode = vnpBankCode;
-    await this.updateInvoiceRecord(record);
-    return { RspCode: '00', Message: 'Confirm Success' };
+    const { changed } = await this.changeInvoice(record.id, (current) => {
+      if (isSettled(current) || current.orderStatus === 'CANCELLED' || current.txnRef !== txnRef) {
+        return false;
+      }
+      current.paymentStatus = 'PAYMENT_FAILED';
+      current.orderStatus = 'PAYMENT_FAILED';
+      current.vnpTransactionNo = vnpTransactionNo;
+      current.bankCode = vnpBankCode;
+      return true;
+    });
+    return changed
+      ? { RspCode: '00', Message: 'Confirm Success' }
+      : { RspCode: '02', Message: 'Order already confirmed' };
   }
 
   /**
@@ -2154,48 +2216,98 @@ export class InStayVnpayServiceOrderService {
     const stayNights = enumerateStayNights(checkInLocal, checkOutLocal);
     await this.resolveCheckedInStayUnits(em, booking, stayNights.length);
 
-    if (record.paymentStatus === 'PAID' || record.paymentStatus === 'REFUNDED') {
+    // Phiên cũ hết giờ: phải hỏi VNPay cho rõ rồi mới mở mã mới, kẻo khách đã trả ở mã cũ mà phải trả lần nữa
+    if (record.paymentStatus === 'PAYMENT_EXPIRED' && !(await this.isOverdueSessionClosed(record))) {
+      const latest = await this.findRecordById(invoiceId);
       throw new ConflictException(
-        'Hóa đơn dịch vụ này đã được thanh toán, không cần thanh toán lại.',
-      );
-    }
-    if (record.orderStatus === 'CANCELLED') {
-      throw new BadRequestException(
-        'Hóa đơn dịch vụ này đã bị hủy bỏ. Vui lòng tạo đơn đặt dịch vụ mới.',
+        latest && isSettled(latest)
+          ? 'Hóa đơn dịch vụ này đã được thanh toán, không cần thanh toán lại.'
+          : 'Lần thanh toán trước đang được xác minh với VNPay. Quý khách vui lòng không trả lại, đợi vài phút rồi mở lại hóa đơn.',
       );
     }
 
-    // Tái thẩm định độc lập khuyến mãi dịch vụ tại thời điểm Thanh toán lại sau khi phiên 20 phút hết hạn:
-    // - Còn chương trình giảm giá hợp lệ & còn ngân sách -> tiếp tục áp dụng giá giảm.
-    // - Hết chương trình giảm giá -> gỡ bỏ giảm giá (ẩn KM hết hạn) và quay về giá gốc dịch vụ ban đầu khi đặt!
-    await this.reconcileInStayServicePromoOnRetry(em, booking, record, new Date());
+    let payment!: { paymentUrl: string; paymentCutoffAt: Date };
+    const { record: updated } = await this.changeInvoice(invoiceId, async (current, em) => {
+      if (isSettled(current)) {
+        throw new ConflictException(
+          'Hóa đơn dịch vụ này đã được thanh toán, không cần thanh toán lại.',
+        );
+      }
+      if (current.orderStatus === 'CANCELLED') {
+        throw new BadRequestException(
+          'Hóa đơn dịch vụ này đã bị hủy bỏ. Vui lòng tạo đơn đặt dịch vụ mới.',
+        );
+      }
 
-    if (record.finalPayableAmount <= 0) {
-      throw new BadRequestException('Hóa đơn dịch vụ không có số dư cần thanh toán qua VNPay.');
-    }
+      // Phiên cũ còn mở thì mở lại đúng mã đó: bấm ở hai tab vẫn ra một giao dịch nên không trả trùng được
+      const reopen = current.paymentStatus === 'PAYMENT_PENDING' && Boolean(current.gatewayExpireAt);
+      if (!reopen) {
+        if (current.txnRef !== record.txnRef || current.paymentStatus !== record.paymentStatus) {
+          throw new ConflictException('Hóa đơn vừa thay đổi. Vui lòng bấm thanh toán lại lần nữa.');
+        }
+        // Tính lại khuyến mãi tại lúc trả lại: chương trình còn hiệu lực thì giữ, đã hết thì về giá gốc
+        await this.reconcileInStayServicePromoOnRetry(em, booking, current, new Date());
+        if (current.finalPayableAmount <= 0) {
+          throw new BadRequestException(
+            'Hóa đơn dịch vụ không có số dư cần thanh toán qua VNPay.',
+          );
+        }
+        current.txnRef = this.buildServiceTxnRef(booking.id);
+        current.attemptNo = Number(current.attemptNo || 1) + 1;
+        current.paymentStatus = 'PAYMENT_PENDING';
+        current.orderStatus = 'PAYMENT_PENDING';
+      }
 
-    const newTxnRef = this.buildServiceTxnRef(booking.id);
-    const { paymentUrl, paymentCutoffAt } = this.vnpayService.buildPaymentUrl({
-      txnRef: newTxnRef,
-      amount: record.finalPayableAmount,
-      orderInfo: `Thanh toan lai dich vu phong ${record.invoiceCode} don ${booking.bookingCode}`,
-      ipAddr: clientIp || '127.0.0.1',
-      cutoffMinutes: 20,
+      payment = this.vnpayService.buildPaymentUrl({
+        txnRef: current.txnRef,
+        amount: current.finalPayableAmount,
+        orderInfo: `Thanh toan dich vu phong ${current.invoiceCode} don ${booking.bookingCode}`,
+        ipAddr: clientIp || '127.0.0.1',
+        cutoffMinutes: PAYMENT_MINUTES,
+        createDate: reopen
+          ? this.sessionStartedAt(current)
+          : new Date(Math.floor(Date.now() / 1000) * 1000),
+      });
+      if (!reopen) current.gatewayExpireAt = payment.paymentCutoffAt.toISOString();
+      return !reopen;
     });
 
-    record.txnRef = newTxnRef;
-    record.attemptNo = Number(record.attemptNo || 1) + 1;
-    record.paymentStatus = 'PAYMENT_PENDING';
-    record.orderStatus = 'PAYMENT_PENDING';
-    record.gatewayExpireAt = paymentCutoffAt.toISOString();
-
-    const updated = await this.updateInvoiceRecord(record);
     return {
-      paymentUrl,
-      paymentCutoffAt: paymentCutoffAt.toISOString(),
-      txnRef: newTxnRef,
+      paymentUrl: payment.paymentUrl,
+      paymentCutoffAt: payment.paymentCutoffAt.toISOString(),
+      txnRef: updated.txnRef,
       invoice: this.stripInternalFields(updated),
     };
+  }
+
+  private sessionStartedAt(record: InternalStoredInvoiceRecord): Date {
+    return new Date(new Date(record.gatewayExpireAt!).getTime() - PAYMENT_MINUTES * 60 * 1000);
+  }
+
+  /** Hỏi VNPay về phiên đã hết giờ. Đã trả thì ghi nhận luôn; chỉ trả true khi chắc chắn khách chưa trả ở mã này. */
+  private async isOverdueSessionClosed(record: InternalStoredInvoiceRecord): Promise<boolean> {
+    try {
+      const reply = await this.vnpayService.queryDr({
+        txnRef: record.txnRef,
+        transactionDate: this.sessionStartedAt(record),
+      });
+      const responseCode = String(reply?.vnp_ResponseCode || '');
+      const state = String(reply?.vnp_TransactionStatus || '');
+      if (responseCode === '00' && state === '00') {
+        await this.processVnpayIpnForServiceOrder({ ...reply, vnp_TxnRef: record.txnRef }, true);
+        return false;
+      }
+      const overdueMs = Date.now() - new Date(record.gatewayExpireAt!).getTime();
+      // 91: khách chưa mở giao dịch; 02: thất bại; 01: còn dở dang, phải chờ thêm sau giờ hết hạn
+      return (
+        responseCode === '91' ||
+        (responseCode === '00' &&
+          (state === '02' || (state === '01' && overdueMs > LATE_RESULT_GRACE_MS)))
+      );
+    } catch (err) {
+      this.logger.error(`Không đối soát được giao dịch ${record.txnRef}: ${String(err)}`);
+      return false;
+    }
   }
 
   private async reconcileInStayServicePromoOnRetry(
@@ -2298,15 +2410,7 @@ export class InStayVnpayServiceOrderService {
 
     let nextBenefitApplied = 0;
     if (record.benefitBalanceApplied > 0) {
-      const usableAccounts = await this.loadUsableServiceBenefitAccounts(
-        em,
-        booking,
-        false,
-      );
-      const availBalance = usableAccounts.reduce(
-        (s, a) => s + Math.max(0, Math.round(Number(a.availableAmount || 0))),
-        0,
-      );
+      const availBalance = await this.availableBenefitBalance(em, booking, record.id);
       nextBenefitApplied = Math.min(
         record.benefitBalanceApplied,
         availBalance,
@@ -2348,52 +2452,40 @@ export class InStayVnpayServiceOrderService {
       actor,
     );
 
-    if (record.orderStatus === 'READY_TO_SERVE') {
-      return this.stripInternalFields(record);
-    }
-    if (record.paymentStatus !== 'PAID') {
-      throw new BadRequestException(
-        'Khách hàng chưa hoàn tất thanh toán VNPay cho hóa đơn dịch vụ này nên lễ tân chưa thể xác nhận.',
-      );
-    }
-    if (record.orderStatus !== 'AWAITING_RECEPTION_CONFIRMATION') {
-      throw new ConflictException(
-        `Hóa đơn dịch vụ đang ở trạng thái ${record.orderStatus} nên không thể xác nhận.`,
-      );
-    }
-
     const now = new Date();
-    // Đồng bộ các phiếu ServiceRequest sang CONFIRMED
-    if (record.serviceRequestIds.length > 0) {
-      try {
-        await this.dataSource.transaction(async (txEm) => {
-          if (typeof txEm.getRepository === 'function') {
-            const srRepo = txEm.getRepository(ServiceRequest);
-            if (srRepo && typeof srRepo.find === 'function') {
-              const reqs = await srRepo.find({
-                where: { id: In(record.serviceRequestIds) },
-              });
-              for (const req of reqs) {
-                req.status = ServiceRequestStatus.CONFIRMED;
-                req.confirmedAt = now;
-                if (actor.id && /^\d+$/.test(String(actor.id))) {
-                  req.assignedTo = Number(actor.id);
-                }
-                await srRepo.save(req);
-              }
-            }
-          }
-        });
-      } catch {}
-    }
+    const { record: updated, changed } = await this.changeInvoice(invoiceId, async (current, txEm) => {
+      if (current.orderStatus === 'READY_TO_SERVE') return false;
+      if (current.paymentStatus !== 'PAID') {
+        throw new BadRequestException(
+          'Khách hàng chưa hoàn tất thanh toán VNPay cho hóa đơn dịch vụ này nên lễ tân chưa thể xác nhận.',
+        );
+      }
+      if (current.orderStatus !== 'AWAITING_RECEPTION_CONFIRMATION') {
+        throw new ConflictException(
+          `Hóa đơn dịch vụ đang ở trạng thái ${current.orderStatus} nên không thể xác nhận.`,
+        );
+      }
 
-    record.orderStatus = 'READY_TO_SERVE';
-    record.confirmedBy = String(actor.id);
-    record.confirmedByName = staffName;
-    record.confirmedAt = now.toISOString();
-    record.confirmNote = confirmNote?.trim() || null;
+      // Chỉ xác nhận các phiếu sinh ra từ chính hóa đơn này
+      if (current.serviceRequestIds.length > 0) {
+        const srRepo = txEm.getRepository(ServiceRequest);
+        const slips = await srRepo.find({ where: { id: In(current.serviceRequestIds) } });
+        for (const slip of slips) {
+          slip.status = ServiceRequestStatus.CONFIRMED;
+          slip.confirmedAt = now;
+          if (/^\d+$/.test(String(actor.id))) slip.assignedTo = Number(actor.id);
+          await srRepo.save(slip);
+        }
+      }
 
-    const updated = await this.updateInvoiceRecord(record);
+      current.orderStatus = 'READY_TO_SERVE';
+      current.confirmedBy = String(actor.id);
+      current.confirmedByName = staffName;
+      current.confirmedAt = now.toISOString();
+      current.confirmNote = confirmNote?.trim() || null;
+      return true;
+    });
+    if (!changed) return this.stripInternalFields(updated);
 
     // Gửi Gmail thông báo cho khách hàng biết dịch vụ đã được lễ tân xác nhận & Sẵn sàng đáp ứng
     const recipientInfo = await this.lookupRecipientAndHotel(booking);
@@ -2494,16 +2586,23 @@ export class InStayVnpayServiceOrderService {
 
     // Trường hợp 1: Đơn dịch vụ chưa thanh toán -> hủy 0đ ngay lập tức
     if (record.paymentStatus !== 'PAID') {
-      record.paymentStatus = 'CANCELLED_UNPAID';
-      record.orderStatus = 'CANCELLED';
-      record.cancelledBy = String(actor.id);
-      record.cancelledByName = actorName;
-      record.cancelledAt = now.toISOString();
-      record.cancelReason = cancelReason;
-      record.refundAmount = 0;
-
-      const updated = await this.updateInvoiceRecord(record);
-      return this.stripInternalFields(updated);
+      const { record: cancelled } = await this.changeInvoice(record.id, (current) => {
+        if (isSettled(current)) {
+          throw new ConflictException(
+            'Hóa đơn vừa được thanh toán thành công. Vui lòng tải lại trang trước khi hủy.',
+          );
+        }
+        if (current.orderStatus === 'CANCELLED') return false;
+        current.paymentStatus = 'CANCELLED_UNPAID';
+        current.orderStatus = 'CANCELLED';
+        current.cancelledBy = String(actor.id);
+        current.cancelledByName = actorName;
+        current.cancelledAt = now.toISOString();
+        current.cancelReason = cancelReason;
+        current.refundAmount = 0;
+        return true;
+      });
+      return this.stripInternalFields(cancelled);
     }
 
     // Trường hợp 2: Đơn dịch vụ ĐÃ THANH TOÁN -> Thực hiện hoàn tiền thật qua VNPay (`RefundService.processRefund`)
@@ -2533,7 +2632,9 @@ export class InStayVnpayServiceOrderService {
 
     // Hoàn trả ngân sách khuyến mãi, số dư ưu đãi, quota và hủy các phiếu ServiceRequest liên kết
     let restoredBenefitTotal = 0;
-    await this.dataSource.transaction(async (txEm) => {
+    const { record: updated, changed } = await this.changeInvoice(invoiceId, async (record, txEm) => {
+      // Bấm hủy hai lần: VNPay chỉ hoàn một lần (cùng khóa chống trùng), số dư và ưu đãi cũng chỉ trả lại một lần
+      if (record.paymentStatus !== 'PAID') return false;
       for (const line of record.items) {
         if (line.appliedCampaign && line.directDiscountAmount > 0) {
           const lockedCamp = await txEm
@@ -2663,18 +2764,18 @@ export class InStayVnpayServiceOrderService {
           txEm,
         );
       }
+
+      record.paymentStatus = 'REFUNDED';
+      record.orderStatus = 'CANCELLED';
+      record.cancelledBy = String(actor.id);
+      record.cancelledByName = actorName;
+      record.cancelledAt = now.toISOString();
+      record.cancelReason = cancelReason;
+      record.refundAmount = record.finalPayableAmount;
+      record.refundProviderRef = refundProviderRef;
+      return true;
     });
-
-    record.paymentStatus = 'REFUNDED';
-    record.orderStatus = 'CANCELLED';
-    record.cancelledBy = String(actor.id);
-    record.cancelledByName = actorName;
-    record.cancelledAt = now.toISOString();
-    record.cancelReason = cancelReason;
-    record.refundAmount = record.finalPayableAmount;
-    record.refundProviderRef = refundProviderRef;
-
-    const updated = await this.updateInvoiceRecord(record);
+    if (!changed) return this.stripInternalFields(updated);
 
     const recipientInfo = await this.lookupRecipientAndHotel(booking);
     const refundEmailPayload = {

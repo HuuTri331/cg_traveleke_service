@@ -11,6 +11,17 @@ import { InventoryService } from '../../inventory/inventory.service';
 import { ReliableEmailNotificationService } from '../../mail/reliable-email-notification.service';
 import { OutboxService } from '../../outbox/outbox.service';
 import { MultiRoomInvoiceService } from './multi-room-invoice.service';
+import { CustomerWalletService } from '../../customer-wallet/customer-wallet.service';
+
+interface GatewayPaidDetails {
+  responseCode: string;
+  transactionStatus: string;
+  vnpTransactionNo?: string;
+  bankCode?: string;
+  cardType?: string;
+  payDate?: Date | null;
+  rawResponse?: any;
+}
 
 @Injectable()
 export class PaymentFinalizerService {
@@ -24,6 +35,8 @@ export class PaymentFinalizerService {
     private readonly folioAutoPostingService?: FolioAutoPostingService,
     @Optional()
     private readonly reliableEmailService?: ReliableEmailNotificationService,
+    @Optional()
+    private readonly walletService?: CustomerWalletService,
   ) {}
 
   /**
@@ -33,15 +46,7 @@ export class PaymentFinalizerService {
   async finalizeSuccess(
     payment: PaymentTransaction,
     booking: Booking,
-    details: {
-      responseCode: string;
-      transactionStatus: string;
-      vnpTransactionNo?: string;
-      bankCode?: string;
-      cardType?: string;
-      payDate?: Date | null;
-      rawResponse?: any;
-    },
+    details: GatewayPaidDetails,
     manager: EntityManager,
     autoAssignFn?: (bookingId: string, manager: EntityManager) => Promise<void>,
   ) {
@@ -199,6 +204,27 @@ export class PaymentFinalizerService {
       };
     }
 
+    // Phần tiền ví đi kèm lượt thanh toán này phải chốt được trước khi nhận đơn
+    const wallet = this.walletService
+      ? await this.walletService.settlePaidAttempt(manager, {
+          bookingId: String(targetBooking.id),
+          userId: String(targetBooking.userId),
+          txnRef: targetPayment.txnRef,
+        })
+      : { ok: true, walletAmount: 0 };
+    if (!wallet.ok) {
+      this.logger.warn(
+        `[PaymentFinalizer] Booking ${targetBooking.id} thanh toán trễ, số dư ví ${wallet.walletAmount}đ đã dùng cho đơn khác. Hoàn tiền VNPay cho khách.`,
+      );
+      return this.refundUnusableLatePayment(manager, targetPayment, targetBooking, details, {
+        outcome: 'WALLET_BALANCE_ALREADY_SPENT',
+        logNote:
+          'Thanh toán trễ, số dư ví của đơn đã được dùng cho đơn khác - Tự động hoàn lại tiền VNPay',
+        refundReason: 'Late IPN: wallet balance no longer available',
+        message: 'Wallet balance already spent. Compensation refund queued.',
+      });
+    }
+
     // ========================================================
     // TỒN KHO: Commit hold hoặc Reacquire (nếu Late IPN)
     // ========================================================
@@ -225,55 +251,20 @@ export class PaymentFinalizerService {
           `[PaymentFinalizer] Overbooking prevented! Late payment booking ${targetBooking.id} nhưng phòng đã hết. Đánh dấu PAID_REQUIRES_REVIEW & hoàn tiền bồi hoàn.`,
         );
 
-        targetPayment.status = PaymentTransactionStatus.PAID_REQUIRES_REVIEW;
-        targetPayment.responseCode = details.responseCode;
-        targetPayment.transactionStatus = details.transactionStatus;
-        targetPayment.vnpTransactionNo = details.vnpTransactionNo || null;
-        targetPayment.bankCode = details.bankCode || null;
-        targetPayment.cardType = details.cardType || null;
-        targetPayment.payDate = details.payDate || new Date();
-        targetPayment.paidAt = new Date();
-        targetPayment.rawIpnResponse = details.rawResponse || null;
-        await paymentRepo.save(targetPayment);
-
-        const oldStatus = targetBooking.status;
-        targetBooking.status = BookingStatus.PAYMENT_REVIEW;
-        await bookingRepo.save(targetBooking);
-
-        await manager.getRepository(BookingStatusLog).save(
-          manager.getRepository(BookingStatusLog).create({
-            bookingId: targetBooking.id,
-            oldStatus,
-            newStatus: BookingStatus.PAYMENT_REVIEW,
-            changedBy: targetBooking.userId,
-            note: 'Thanh toán thành công nhưng hết phòng (Late IPN) - Tự động bồi hoàn hoàn tiền',
-          }),
-        );
-
-        // Enqueue command refund.process
-        await this.outboxService.addEvent(
+        await this.walletService?.returnAll(
           manager,
-          'refund.process',
-          'PaymentTransaction',
-          targetPayment.id,
-          {
-            bookingId: targetBooking.id,
-            paymentId: targetPayment.id,
-            txnRef: targetPayment.txnRef,
-            amount: targetPayment.amount,
-            transactionNo: details.vnpTransactionNo,
-            transactionDate: details.payDate || new Date(),
-            reason: 'Overbooking prevented on late IPN',
-          },
+          String(targetBooking.id),
+          'Khách sạn đã hết phòng',
         );
-
         return {
-          success: false,
-          paymentStatus: PaymentTransactionStatus.PAID_REQUIRES_REVIEW,
-          bookingStatus: BookingStatus.PAYMENT_REVIEW,
-          outcome: 'OVERBOOKING_PREVENTED',
+          ...(await this.refundUnusableLatePayment(manager, targetPayment, targetBooking, details, {
+            outcome: 'OVERBOOKING_PREVENTED',
+            logNote:
+              'Thanh toán thành công nhưng hết phòng (Late IPN) - Tự động bồi hoàn hoàn tiền',
+            refundReason: 'Overbooking prevented on late IPN',
+            message: 'Overbooking prevented. Compensation refund queued.',
+          })),
           overbookingPrevented: true,
-          message: 'Overbooking prevented. Compensation refund queued.',
         };
       }
     }
@@ -314,6 +305,7 @@ export class PaymentFinalizerService {
           txnRef: targetPayment.txnRef,
           vnpTransactionNo: details.vnpTransactionNo || targetPayment.vnpTransactionNo,
           paidAmountVnd: Number(targetPayment.amount || 0),
+          walletAmountVnd: wallet.walletAmount,
           actorId: targetBooking.userId,
         },
         manager,
@@ -327,7 +319,11 @@ export class PaymentFinalizerService {
         oldStatus,
         newStatus: BookingStatus.PENDING,
         changedBy: targetBooking.userId,
-        note: `Thanh toán VNPay thành công (Mã GD: ${details.vnpTransactionNo || targetPayment.txnRef})`,
+        note: `Thanh toán VNPay thành công (Mã GD: ${details.vnpTransactionNo || targetPayment.txnRef})${
+          wallet.walletAmount > 0
+            ? `, đã trừ số dư ví ${wallet.walletAmount.toLocaleString('vi-VN')}đ`
+            : ''
+        }`,
       }),
     );
 
@@ -400,7 +396,7 @@ export class PaymentFinalizerService {
           await this.reliableEmailService.buildAuthoritativePaidBookingEmailPayload(
             targetBooking,
             targetPayment,
-            { vnpTransactionNo: details.vnpTransactionNo },
+            { vnpTransactionNo: details.vnpTransactionNo, walletAmount: wallet.walletAmount },
             manager,
           );
         emailDispatchPayload = {
@@ -434,6 +430,64 @@ export class PaymentFinalizerService {
       outcome: 'PAID_COMMITTED',
       payment: targetPayment,
       booking: targetBooking,
+    };
+  }
+
+  /** VNPay đã thu tiền nhưng đơn không nhận được nữa: chuyển đơn sang chờ xem xét và hoàn đủ tiền VNPay. */
+  private async refundUnusableLatePayment(
+    manager: EntityManager,
+    payment: PaymentTransaction,
+    booking: Booking,
+    details: GatewayPaidDetails,
+    reason: { outcome: string; logNote: string; refundReason: string; message: string },
+  ) {
+    payment.status = PaymentTransactionStatus.PAID_REQUIRES_REVIEW;
+    payment.responseCode = details.responseCode;
+    payment.transactionStatus = details.transactionStatus;
+    payment.vnpTransactionNo = details.vnpTransactionNo || null;
+    payment.bankCode = details.bankCode || null;
+    payment.cardType = details.cardType || null;
+    payment.payDate = details.payDate || new Date();
+    payment.paidAt = new Date();
+    payment.rawIpnResponse = details.rawResponse || null;
+    await manager.getRepository(PaymentTransaction).save(payment);
+
+    const oldStatus = booking.status;
+    booking.status = BookingStatus.PAYMENT_REVIEW;
+    await manager.getRepository(Booking).save(booking);
+
+    await manager.getRepository(BookingStatusLog).save(
+      manager.getRepository(BookingStatusLog).create({
+        bookingId: booking.id,
+        oldStatus,
+        newStatus: BookingStatus.PAYMENT_REVIEW,
+        changedBy: booking.userId,
+        note: reason.logNote,
+      }),
+    );
+
+    await this.outboxService.addEvent(
+      manager,
+      'refund.process',
+      'PaymentTransaction',
+      payment.id,
+      {
+        bookingId: booking.id,
+        paymentId: payment.id,
+        txnRef: payment.txnRef,
+        amount: payment.amount,
+        transactionNo: details.vnpTransactionNo,
+        transactionDate: details.payDate || new Date(),
+        reason: reason.refundReason,
+      },
+    );
+
+    return {
+      success: false,
+      paymentStatus: PaymentTransactionStatus.PAID_REQUIRES_REVIEW,
+      bookingStatus: BookingStatus.PAYMENT_REVIEW,
+      outcome: reason.outcome,
+      message: reason.message,
     };
   }
 }

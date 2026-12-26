@@ -10,68 +10,62 @@ import {
   AccessibleStatisticsHotelItem,
   HotelMonthlyStatisticsService,
 } from './hotel-monthly-statistics.service';
+import { loadPaidSurchargeByBooking } from './paid-extra-guest-surcharges';
 
 const DEFAULT_HOTEL_TZ = 'Asia/Ho_Chi_Minh';
 
-export interface OrderOutcomeCompositionSlice {
-  key: 'PAID_ACTIVE_ORDERS' | 'CANCELLED_ORDERS';
+export type OrderOutcomeGroup = 'PAID' | 'CANCELLED' | 'FAILED';
+
+export type OrderOutcomeStage =
+  | 'PAID_AWAITING_CHECKIN'
+  | 'PAID_CHECKED_IN'
+  | 'PAID_CHECKED_OUT'
+  | 'PAID_NOSHOW'
+  | 'CANCELLED_UNPAID'
+  | 'FAILED_AWAITING_REFUND'
+  | 'FAILED_REFUNDED'
+  | 'FAILED_PAYMENT_EXPIRED'
+  | 'FAILED_PAYMENT_ERROR';
+
+export interface OrderOutcomeCounts {
+  paidOrdersCount: number;
+  cancelledOrdersCount: number;
+  failedOrdersCount: number;
+}
+
+export interface OrderOutcomeStageStat {
+  key: OrderOutcomeStage;
+  group: OrderOutcomeGroup;
   label: string;
   ordersCount: number;
   percentage: number;
-  description: string;
 }
 
-export interface OrderDetailedSubStageSlice {
-  key:
-    | 'PAID_AWAITING_CHECKIN'
-    | 'PAID_CHECKED_IN'
-    | 'PAID_CHECKED_OUT'
-    | 'PAID_NOSHOW'
-    | 'CANCELLED_UNPAID'
-    | 'CANCELLED_AFTER_PAID';
-  group: 'PAID' | 'CANCELLED';
-  label: string;
-  ordersCount: number;
-  percentageOfTotalTracked: number;
-}
-
-export interface DailyPaidVsCancelledOrderPoint {
+export interface DailyOrderOutcomePoint extends OrderOutcomeCounts {
   date: string;
-  dayOfMonth: number;
   dayLabel: string;
-  paidOrdersCount: number;
-  cancelledOrdersCount: number;
-  cancelledUnpaidCount: number;
-  cancelledAfterPaidCount: number;
 }
 
-export interface SingleMonthPaidAndCancelledOrdersStats {
+export interface MonthlyOrderOutcomePoint extends OrderOutcomeCounts {
   month: number;
   year: number;
   periodLabel: string;
+}
+
+export interface SingleMonthOrderOutcomeStats extends MonthlyOrderOutcomePoint {
   monthStartDate: string;
   monthEndInclusiveDate: string;
-  daysInMonth: number;
-  totalTrackedOrdersCount: number;
-  paidOrdersCount: number;
-  paidOrdersBreakdown: {
-    awaitingCheckInOrdersCount: number;
-    checkedInOrdersCount: number;
-    checkedOutCompletedOrdersCount: number;
-    noShowPaidOrdersCount: number;
-    totalPaidValueVnd: number;
-  };
-  cancelledOrdersCount: number;
-  cancelledOrdersBreakdown: {
-    cancelledUnpaidOrdersCount: number;
-    cancelledAfterPaidOrdersCount: number;
-    totalCancelledValueVnd: number;
-  };
-  cancellationRatePercent: number;
-  paidSuccessRatePercent: number;
-  compositionSlices: OrderOutcomeCompositionSlice[];
-  detailedSubStageSlices: OrderDetailedSubStageSlice[];
-  dailyTimeline: DailyPaidVsCancelledOrderPoint[];
+  /** = 3 nhóm cộng lại, mỗi đơn chỉ nằm trong đúng một nhóm của đúng một tháng */
+  totalOrdersCount: number;
+  paidPercentage: number;
+  cancelledPercentage: number;
+  failedPercentage: number;
+  /** Giá trị các đơn đã thanh toán, đã gồm phụ thu khách ở thêm */
+  totalPaidValueVnd: number;
+  /** Phần phụ thu khách ở thêm nằm trong totalPaidValueVnd */
+  surchargeVnd: number;
+  stages: OrderOutcomeStageStat[];
+  dailyTimeline: DailyOrderOutcomePoint[];
 }
 
 export interface HotelPaidAndCancelledOrdersComparisonResponse {
@@ -83,39 +77,127 @@ export interface HotelPaidAndCancelledOrdersComparisonResponse {
     timezone: string;
   };
   evaluatedAt: string;
-  comparisonSummary: {
-    currentPaidOrdersCount: number;
-    previousPaidOrdersCount: number;
-    paidDeltaCount: number;
-    paidDeltaPercent: number | null;
-    currentCancelledOrdersCount: number;
-    previousCancelledOrdersCount: number;
-    cancelledDeltaCount: number;
-    cancelledDeltaPercent: number | null;
-  };
-  currentMonth: SingleMonthPaidAndCancelledOrdersStats;
-  previousMonth: SingleMonthPaidAndCancelledOrdersStats;
+  currentMonth: SingleMonthOrderOutcomeStats;
+  previousMonth: SingleMonthOrderOutcomeStats;
+  /** 6 tháng gần nhất tính tới tháng đang xem, cũ trước mới sau */
+  monthlyTrend: MonthlyOrderOutcomePoint[];
 }
 
-interface PaidOrdersFlowResult {
-  uniqueOrderIds: Set<string>;
-  awaitingCheckInOrdersCount: number;
-  checkedInOrdersCount: number;
-  checkedOutCompletedOrdersCount: number;
-  noShowPaidOrdersCount: number;
-  totalPaidValueVnd: number;
-  dailyCounts: Map<string, number>;
+type Row = Record<string, unknown>;
+
+interface OrderOutcome {
+  stage: OrderOutcomeStage;
+  /** Thời điểm quyết định đơn thuộc tháng nào */
+  at: Date;
+  valueVnd: number;
 }
 
-interface CancelledOrdersFlowResult {
-  uniqueOrderIds: Set<string>;
-  cancelledUnpaidOrdersCount: number;
-  cancelledAfterPaidOrdersCount: number;
-  totalCancelledValueVnd: number;
-  dailyTotalCounts: Map<string, number>;
-  dailyUnpaidCounts: Map<string, number>;
-  dailyAfterPaidCounts: Map<string, number>;
+const TREND_MONTHS = 6;
+
+const STAGES: Array<{ key: OrderOutcomeStage; group: OrderOutcomeGroup; label: string }> = [
+  { key: 'PAID_AWAITING_CHECKIN', group: 'PAID', label: 'Đã thanh toán, chờ nhận phòng' },
+  { key: 'PAID_CHECKED_IN', group: 'PAID', label: 'Đã thanh toán, đang ở' },
+  { key: 'PAID_CHECKED_OUT', group: 'PAID', label: 'Đã thanh toán, đã trả phòng' },
+  { key: 'PAID_NOSHOW', group: 'PAID', label: 'Đã thanh toán, khách không đến' },
+  { key: 'CANCELLED_UNPAID', group: 'CANCELLED', label: 'Huỷ khi khách chưa thanh toán' },
+  { key: 'FAILED_AWAITING_REFUND', group: 'FAILED', label: 'Đã thanh toán rồi huỷ, tiền chưa hoàn hết' },
+  { key: 'FAILED_REFUNDED', group: 'FAILED', label: 'Đã thanh toán rồi huỷ, đã hoàn hết tiền' },
+  { key: 'FAILED_PAYMENT_EXPIRED', group: 'FAILED', label: 'Hết hạn thanh toán' },
+  { key: 'FAILED_PAYMENT_ERROR', group: 'FAILED', label: 'Thanh toán thất bại' },
+];
+
+const GROUP_BY_STAGE = new Map(STAGES.map((stage) => [stage.key, stage.group]));
+const COUNT_KEY: Record<OrderOutcomeGroup, keyof OrderOutcomeCounts> = {
+  PAID: 'paidOrdersCount',
+  CANCELLED: 'cancelledOrdersCount',
+  FAILED: 'failedOrdersCount',
+};
+
+const PAID_STAGE_BY_STATUS: Record<string, OrderOutcomeStage> = {
+  PENDING: 'PAID_AWAITING_CHECKIN',
+  CONFIRMED: 'PAID_AWAITING_CHECKIN',
+  CHECKED_IN: 'PAID_CHECKED_IN',
+  COMPLETED: 'PAID_CHECKED_OUT',
+  NO_SHOW: 'PAID_NOSHOW',
+  CLOSED_NO_SHOW: 'PAID_NOSHOW',
+};
+const MONEY_RECEIVED_STATUSES = new Set([
+  'PAID',
+  'PAID_REQUIRES_REVIEW',
+  'REFUND_PENDING',
+  'REFUNDED',
+]);
+
+const time = (value: unknown): number | null => {
+  if (!value) return null;
+  const ms = new Date(value as string | Date).getTime();
+  return Number.isNaN(ms) ? null : ms;
+};
+const known = (values: Array<number | null>) => values.filter((v): v is number => v !== null);
+const earliest = (values: Array<number | null>) =>
+  known(values).length > 0 ? Math.min(...known(values)) : null;
+const latest = (values: Array<number | null>) =>
+  known(values).length > 0 ? Math.max(...known(values)) : null;
+
+const isFullyRefunded = (payment: Row) =>
+  payment.status === 'REFUNDED' ||
+  (Number(payment.amount || 0) > 0 && Number(payment.refundAmount || 0) >= Number(payment.amount));
+
+/**
+ * Xếp một đơn vào đúng một nhóm, kèm thời điểm dùng để chọn tháng:
+ * - ĐÃ THANH TOÁN: đã trả tiền và chưa huỷ, kể cả đang ở hay đã trả phòng -> tính theo ngày THANH TOÁN.
+ * - ĐÃ HUỶ: bị huỷ khi khách chưa trả đồng nào -> theo ngày HUỶ.
+ * - THẤT BẠI: khách đã trả tiền rồi mới huỷ, dù tiền hoàn đã về hay chưa -> theo ngày HUỶ, nên tiền về
+ *   tháng sau không làm đơn đổi nhóm hay đổi tháng; hết hạn hoặc lỗi thanh toán -> theo ngày hết hạn hoặc lỗi.
+ * Trả về null khi đơn còn đang chờ thanh toán.
+ */
+export function classifyOrderOutcome(order: Row, payments: Row[]): OrderOutcome | null {
+  const status = String(order.status || '').toUpperCase();
+  if (status === 'PAYMENT_PENDING') return null;
+
+  const createdAt = time(order.createdAt);
+  const closedAt = time(order.cancelledAt) ?? time(order.rejectedAt);
+  const outcome = (stage: OrderOutcomeStage, ...candidates: Array<number | null>): OrderOutcome => ({
+    stage,
+    at: new Date([...candidates, createdAt].find((ms) => ms !== null) as number),
+    valueVnd: Math.max(0, Math.round(Number(order.estimatedTotal || 0))),
+  });
+
+  const received = payments.filter((p) => MONEY_RECEIVED_STATUSES.has(String(p.status)));
+  // PAYMENT_REVIEW: tiền về sau khi đơn đã hết hạn, đơn không nhận được nữa và tiền được trả lại
+  if (received.length > 0 && status !== 'PAYMENT_REVIEW') {
+    if (received.every(isFullyRefunded)) {
+      return outcome('FAILED_REFUNDED', closedAt, latest(received.map((p) => time(p.refundedAt))));
+    }
+    const kept = received.filter((p) => !isFullyRefunded(p) && p.status !== 'REFUND_PENDING');
+    const paidStage = PAID_STAGE_BY_STATUS[status];
+    if (paidStage && kept.length > 0) {
+      const paidAt = kept.map((p) => time(p.paidAt) ?? time(p.payDate) ?? time(p.createdAt));
+      return outcome(paidStage, earliest(paidAt));
+    }
+    return outcome('FAILED_AWAITING_REFUND', closedAt);
+  }
+
+  // Trạng thái đã thanh toán nhưng không có giao dịch nào thu được tiền: không đủ căn cứ để đếm
+  if (PAID_STAGE_BY_STATUS[status]) return null;
+
+  // Đơn quá hạn 2 giờ bị hệ thống tự đổi sang CANCELLED: đó là hết hạn thanh toán, không phải khách huỷ
+  if (status === 'CANCELLED' && !Number(order.cancelledBySystem || 0)) {
+    return outcome('CANCELLED_UNPAID', closedAt);
+  }
+  const lastAttempt = [...payments].sort(
+    (a, b) => Number(b.attemptNo || 0) - Number(a.attemptNo || 0),
+  )[0];
+  return outcome(
+    status === 'PAYMENT_FAILED' || lastAttempt?.status === 'FAILED'
+      ? 'FAILED_PAYMENT_ERROR'
+      : 'FAILED_PAYMENT_EXPIRED',
+    latest(payments.map((p) => time(p.failedAt) ?? time(p.expiredAt))),
+    closedAt,
+  );
 }
+
+type OrderOutcomeWithSurcharge = OrderOutcome & { surchargeVnd: number };
 
 function getLocalYearMonthInTz(
   at: Date,
@@ -153,27 +235,7 @@ function computeMonthBoundaries(year: number, month: number) {
   };
 }
 
-/**
- * SERVICE ĐỘC LẬP 100% CHO BIỂU ĐỒ 6:
- * Thống kê tổng số Đơn hàng đã thanh toán / hoàn thành và Đơn hàng bị hủy bỏ
- * trong Tháng hiện tại so với Tháng trước.
- *
- * - Tách riêng 2 hàm xử lý độc lập để sửa/bảo trì luồng này không bao giờ ảnh hưởng luồng kia:
- *   1) `collectPaidActiveOrdersInMonth`:
- *      - Ghi nhận mọi hóa đơn trong tháng đã thanh toán thành công (dù chưa check-in `PENDING`/`CONFIRMED`,
- *        đã `CHECKED_IN`, đã check-out `COMPLETED`, hay `NO_SHOW`/`CLOSED_NO_SHOW`).
- *      - Khử trùng tuyệt đối theo `booking.id` (`Set<string>`): Mỗi hóa đơn (kể cả chứa nhiều vé `VE001..VE00N`)
- *        chỉ được cộng `+1` duy nhất; khi hóa đơn chuyển giai đoạn từ chưa check-in -> `CHECKED_IN` -> `COMPLETED`
- *        TUYỆT ĐỐI KHÔNG cộng dồn thêm lần 2.
- *      - Loại trừ hoàn toàn mọi hóa đơn đã chuyển sang `CANCELLED` (đảm bảo khi đơn đã thanh toán bị hủy về sau,
- *        tổng số đơn đã thanh toán tự động giảm đi `-1`).
- *   2) `collectCancelledOrdersInMonth`:
- *      - Ghi nhận mọi hóa đơn bị hủy bỏ (`status = 'CANCELLED'`) trong tháng, bao gồm:
- *        (a) Đơn gửi thanh toán nhưng chưa thanh toán rồi khách hủy bỏ (`cancelledUnpaidOrdersCount`).
- *        (b) Đơn đã từng thanh toán thành công nhưng sau đó hủy bỏ (`cancelledAfterPaidOrdersCount` -> giảm `-1` bên Đã thanh toán
- *            và tăng `+1` bên Đơn bị hủy bỏ).
- * - Phân quyền nghiêm ngặt: Chỉ ADMIN và Chủ / Quản lý khách sạn được xem; Nhân viên lễ tân bị chặn 403.
- */
+/** Biểu đồ 6: số đơn đã thanh toán, đã huỷ và thất bại theo từng tháng. Chỉ Admin và Quản lý khách sạn được xem. */
 @Injectable()
 export class HotelPaidAndCancelledOrdersStatsService {
   constructor(
@@ -240,26 +302,15 @@ export class HotelPaidAndCancelledOrdersStatsService {
       throw new BadRequestException('Năm thống kê không hợp lệ.');
     }
 
-    const prevMonth = targetMonth === 1 ? 12 : targetMonth - 1;
-    const prevYear = targetMonth === 1 ? targetYear - 1 : targetYear;
-
-    const [currentMonth, previousMonth] = await Promise.all([
-      this.computeSingleMonthOrderOutcomes(hotelId, targetYear, targetMonth),
-      this.computeSingleMonthOrderOutcomes(hotelId, prevYear, prevMonth),
-    ]);
-
-    const paidDeltaCount = currentMonth.paidOrdersCount - previousMonth.paidOrdersCount;
-    const paidDeltaPercent =
-      previousMonth.paidOrdersCount > 0
-        ? Number(((paidDeltaCount / previousMonth.paidOrdersCount) * 100).toFixed(1))
-        : null;
-
-    const cancelledDeltaCount =
-      currentMonth.cancelledOrdersCount - previousMonth.cancelledOrdersCount;
-    const cancelledDeltaPercent =
-      previousMonth.cancelledOrdersCount > 0
-        ? Number(((cancelledDeltaCount / previousMonth.cancelledOrdersCount) * 100).toFixed(1))
-        : null;
+    const months = Array.from({ length: TREND_MONTHS }, (_, i) => {
+      const index = targetYear * 12 + (targetMonth - 1) - (TREND_MONTHS - 1 - i);
+      return computeMonthBoundaries(Math.floor(index / 12), (index % 12) + 1);
+    });
+    const outcomes = await this.loadOrderOutcomes(
+      hotelId,
+      months[TREND_MONTHS - 1].monthEndExclusiveAt,
+    );
+    const stats = months.map((bounds) => this.summarizeMonth(outcomes, bounds));
 
     return {
       hotel: {
@@ -270,137 +321,110 @@ export class HotelPaidAndCancelledOrdersStatsService {
         timezone: DEFAULT_HOTEL_TZ,
       },
       evaluatedAt: now.toISOString(),
-      comparisonSummary: {
-        currentPaidOrdersCount: currentMonth.paidOrdersCount,
-        previousPaidOrdersCount: previousMonth.paidOrdersCount,
-        paidDeltaCount,
-        paidDeltaPercent,
-        currentCancelledOrdersCount: currentMonth.cancelledOrdersCount,
-        previousCancelledOrdersCount: previousMonth.cancelledOrdersCount,
-        cancelledDeltaCount,
-        cancelledDeltaPercent,
-      },
-      currentMonth,
-      previousMonth,
+      currentMonth: stats[TREND_MONTHS - 1],
+      previousMonth: stats[TREND_MONTHS - 2],
+      monthlyTrend: stats.map((m) => ({
+        month: m.month,
+        year: m.year,
+        periodLabel: m.periodLabel,
+        paidOrdersCount: m.paidOrdersCount,
+        cancelledOrdersCount: m.cancelledOrdersCount,
+        failedOrdersCount: m.failedOrdersCount,
+      })),
     };
   }
 
-  private async computeSingleMonthOrderOutcomes(
-    hotelId: string,
-    year: number,
-    month: number,
-  ): Promise<SingleMonthPaidAndCancelledOrdersStats> {
-    const bounds = computeMonthBoundaries(year, month);
-    const { monthStartAt, monthEndExclusiveAt, daysInMonth, yearPrefix } = bounds;
-    const pad2 = (v: number) => String(v).padStart(2, '0');
-
-    // Chạy 2 hàm độc lập hoàn toàn cho Luồng Đơn đã thanh toán và Luồng Đơn bị hủy bỏ
-    const [paidFlow, cancelledFlow] = await Promise.all([
-      this.collectPaidActiveOrdersInMonth(
-        hotelId,
-        monthStartAt,
-        monthEndExclusiveAt,
-        yearPrefix,
+  /** Mọi đơn tạo trước cuối tháng đang xem: đơn tạo tháng trước vẫn có thể được trả tiền hoặc huỷ trong tháng này. */
+  private async loadOrderOutcomes(hotelId: string, createdBefore: Date): Promise<OrderOutcomeWithSurcharge[]> {
+    const [orders, payments, surchargeByBooking] = (await Promise.all([
+      this.dataSource.query(
+        `SELECT
+           b.id AS bookingId,
+           b.status AS status,
+           b.estimated_total AS estimatedTotal,
+           b.created_at AS createdAt,
+           b.cancelled_at AS cancelledAt,
+           b.rejected_at AS rejectedAt,
+           EXISTS (
+             SELECT 1 FROM booking_status_logs l
+             WHERE l.booking_id = b.id AND l.new_status = 'CANCELLED' AND l.actor_type = 'SYSTEM'
+           ) AS cancelledBySystem
+         FROM bookings b
+         WHERE b.hotel_id = ? AND b.created_at < ?`,
+        [hotelId, createdBefore],
       ),
-      this.collectCancelledOrdersInMonth(
-        hotelId,
-        monthStartAt,
-        monthEndExclusiveAt,
-        yearPrefix,
+      this.dataSource.query(
+        `SELECT
+           pt.booking_id AS bookingId,
+           pt.status AS status,
+           pt.attempt_no AS attemptNo,
+           pt.amount AS amount,
+           pt.refund_amount AS refundAmount,
+           pt.paid_at AS paidAt,
+           pt.pay_date AS payDate,
+           pt.failed_at AS failedAt,
+           pt.expired_at AS expiredAt,
+           pt.refunded_at AS refundedAt,
+           pt.created_at AS createdAt
+         FROM payment_transactions pt
+         INNER JOIN bookings b ON b.id = pt.booking_id
+         WHERE b.hotel_id = ? AND b.created_at < ?`,
+        [hotelId, createdBefore],
       ),
-    ]);
+      loadPaidSurchargeByBooking(this.dataSource, hotelId),
+    ])) as [Row[], Row[], Map<string, number>];
 
-    // Chốt chặn bảo toàn bất biến: Một hóa đơn đã nằm trong tập CANCELLED thì tuyệt đối không bao giờ nằm trong tập PAID
-    const paidOrdersCount = paidFlow.uniqueOrderIds.size;
-    const cancelledOrdersCount = cancelledFlow.uniqueOrderIds.size;
-    const totalTrackedOrdersCount = paidOrdersCount + cancelledOrdersCount;
-
-    const pct = (part: number) =>
-      totalTrackedOrdersCount > 0
-        ? Number(((part / totalTrackedOrdersCount) * 100).toFixed(1))
-        : 0;
-
-    const compositionSlices: OrderOutcomeCompositionSlice[] = [
-      {
-        key: 'PAID_ACTIVE_ORDERS',
-        label: 'Đơn hàng đã thanh toán / hoàn thành',
-        ordersCount: paidOrdersCount,
-        percentage: pct(paidOrdersCount),
-        description:
-          'Bao gồm hóa đơn đã thanh toán chờ check-in, đang checked-in hoặc đã check-out (mỗi hóa đơn tính đúng 1 lần, không cộng trùng khi chuyển giai đoạn).',
-      },
-      {
-        key: 'CANCELLED_ORDERS',
-        label: 'Đơn hàng bị hủy bỏ',
-        ordersCount: cancelledOrdersCount,
-        percentage: pct(cancelledOrdersCount),
-        description:
-          'Bao gồm cả đơn chưa thanh toán bị khách hủy và đơn đã thanh toán nhưng hủy về sau (tự động giảm 1 bên Đã thanh toán và tăng 1 bên Đã hủy).',
-      },
-    ];
-
-    const detailedSubStageSlices: OrderDetailedSubStageSlice[] = [
-      {
-        key: 'PAID_AWAITING_CHECKIN',
-        group: 'PAID',
-        label: 'Đã thanh toán (Chờ check-in)',
-        ordersCount: paidFlow.awaitingCheckInOrdersCount,
-        percentageOfTotalTracked: pct(paidFlow.awaitingCheckInOrdersCount),
-      },
-      {
-        key: 'PAID_CHECKED_IN',
-        group: 'PAID',
-        label: 'Đã thanh toán (Đang lưu trú / Checked-in)',
-        ordersCount: paidFlow.checkedInOrdersCount,
-        percentageOfTotalTracked: pct(paidFlow.checkedInOrdersCount),
-      },
-      {
-        key: 'PAID_CHECKED_OUT',
-        group: 'PAID',
-        label: 'Đã thanh toán (Đã trả phòng / Check-out)',
-        ordersCount: paidFlow.checkedOutCompletedOrdersCount,
-        percentageOfTotalTracked: pct(paidFlow.checkedOutCompletedOrdersCount),
-      },
-      ...(paidFlow.noShowPaidOrdersCount > 0
-        ? [
-            {
-              key: 'PAID_NOSHOW' as const,
-              group: 'PAID' as const,
-              label: 'Đã thanh toán (Quá giờ chưa check-in / No-show)',
-              ordersCount: paidFlow.noShowPaidOrdersCount,
-              percentageOfTotalTracked: pct(paidFlow.noShowPaidOrdersCount),
-            },
-          ]
-        : []),
-      {
-        key: 'CANCELLED_UNPAID',
-        group: 'CANCELLED',
-        label: 'Đơn bị hủy (Chưa thanh toán)',
-        ordersCount: cancelledFlow.cancelledUnpaidOrdersCount,
-        percentageOfTotalTracked: pct(cancelledFlow.cancelledUnpaidOrdersCount),
-      },
-      {
-        key: 'CANCELLED_AFTER_PAID',
-        group: 'CANCELLED',
-        label: 'Đơn bị hủy sau khi đã thanh toán',
-        ordersCount: cancelledFlow.cancelledAfterPaidOrdersCount,
-        percentageOfTotalTracked: pct(cancelledFlow.cancelledAfterPaidOrdersCount),
-      },
-    ];
-
-    const dailyTimeline: DailyPaidVsCancelledOrderPoint[] = [];
-    for (let d = 1; d <= daysInMonth; d++) {
-      const dateStr = `${yearPrefix}-${pad2(d)}`;
-      dailyTimeline.push({
-        date: dateStr,
-        dayOfMonth: d,
-        dayLabel: `${pad2(d)}/${pad2(month)}`,
-        paidOrdersCount: paidFlow.dailyCounts.get(dateStr) || 0,
-        cancelledOrdersCount: cancelledFlow.dailyTotalCounts.get(dateStr) || 0,
-        cancelledUnpaidCount: cancelledFlow.dailyUnpaidCounts.get(dateStr) || 0,
-        cancelledAfterPaidCount: cancelledFlow.dailyAfterPaidCounts.get(dateStr) || 0,
-      });
+    const paymentsByOrder = new Map<string, Row[]>();
+    for (const payment of payments) {
+      const id = String(payment.bookingId);
+      const list = paymentsByOrder.get(id);
+      if (list) list.push(payment);
+      else paymentsByOrder.set(id, [payment]);
     }
+    return orders
+      .map((order) => {
+        const id = String(order.bookingId);
+        const outcome = classifyOrderOutcome(order, paymentsByOrder.get(id) || []);
+        return outcome && { ...outcome, surchargeVnd: surchargeByBooking.get(id) || 0 };
+      })
+      .filter((outcome): outcome is OrderOutcomeWithSurcharge => outcome !== null);
+  }
+
+  private summarizeMonth(
+    outcomes: OrderOutcomeWithSurcharge[],
+    bounds: ReturnType<typeof computeMonthBoundaries>,
+  ): SingleMonthOrderOutcomeStats {
+    const inMonth = outcomes.filter(
+      ({ at }) => at >= bounds.monthStartAt && at < bounds.monthEndExclusiveAt,
+    );
+    const noOrders = (): OrderOutcomeCounts => ({
+      paidOrdersCount: 0,
+      cancelledOrdersCount: 0,
+      failedOrdersCount: 0,
+    });
+    const total = noOrders();
+    const byStage = new Map<OrderOutcomeStage, number>();
+    const daily = new Map<string, DailyOrderOutcomePoint>();
+    const pad2 = (v: number) => String(v).padStart(2, '0');
+    for (let day = 1; day <= bounds.daysInMonth; day++) {
+      const date = `${bounds.yearPrefix}-${pad2(day)}`;
+      daily.set(date, { date, dayLabel: `${pad2(day)}/${pad2(bounds.month)}`, ...noOrders() });
+    }
+
+    let totalPaidValueVnd = 0;
+    let totalSurchargeVnd = 0;
+    for (const { stage, at, valueVnd, surchargeVnd } of inMonth) {
+      const group = GROUP_BY_STAGE.get(stage)!;
+      total[COUNT_KEY[group]] += 1;
+      daily.get(toLocalHotelDate(at, DEFAULT_HOTEL_TZ))![COUNT_KEY[group]] += 1;
+      byStage.set(stage, (byStage.get(stage) || 0) + 1);
+      if (group === 'PAID') {
+        totalPaidValueVnd += valueVnd + surchargeVnd;
+        totalSurchargeVnd += surchargeVnd;
+      }
+    }
+    const percent = (count: number) =>
+      inMonth.length > 0 ? Number(((count / inMonth.length) * 100).toFixed(1)) : 0;
 
     return {
       month: bounds.month,
@@ -408,239 +432,19 @@ export class HotelPaidAndCancelledOrdersStatsService {
       periodLabel: bounds.periodLabel,
       monthStartDate: bounds.monthStartDate,
       monthEndInclusiveDate: bounds.monthEndInclusiveDate,
-      daysInMonth,
-      totalTrackedOrdersCount,
-      paidOrdersCount,
-      paidOrdersBreakdown: {
-        awaitingCheckInOrdersCount: paidFlow.awaitingCheckInOrdersCount,
-        checkedInOrdersCount: paidFlow.checkedInOrdersCount,
-        checkedOutCompletedOrdersCount: paidFlow.checkedOutCompletedOrdersCount,
-        noShowPaidOrdersCount: paidFlow.noShowPaidOrdersCount,
-        totalPaidValueVnd: paidFlow.totalPaidValueVnd,
-      },
-      cancelledOrdersCount,
-      cancelledOrdersBreakdown: {
-        cancelledUnpaidOrdersCount: cancelledFlow.cancelledUnpaidOrdersCount,
-        cancelledAfterPaidOrdersCount: cancelledFlow.cancelledAfterPaidOrdersCount,
-        totalCancelledValueVnd: cancelledFlow.totalCancelledValueVnd,
-      },
-      cancellationRatePercent: pct(cancelledOrdersCount),
-      paidSuccessRatePercent: pct(paidOrdersCount),
-      compositionSlices,
-      detailedSubStageSlices,
-      dailyTimeline,
-    };
-  }
-
-  /**
-   * HÀM ĐỘC LẬP LUỒNG 1:
-   * Quét và khử trùng duy nhất theo `booking.id` tất cả hóa đơn ĐÃ THANH TOÁN (và KHÔNG BỊ HỦY) trong tháng.
-   * - Hóa đơn ở bất kỳ giai đoạn nào sau khi thanh toán (`PENDING` đã trả tiền, `CONFIRMED`, `CHECKED_IN`,
-   *   `COMPLETED` đã check-out, `NO_SHOW`, `CLOSED_NO_SHOW`) đều chỉ tính đúng `+1` lần cho mã hóa đơn đó.
-   * - Nếu hóa đơn đó sau này chuyển sang `CANCELLED`, nó sẽ tự động không còn xuất hiện ở hàm này (`-1`).
-   */
-  private async collectPaidActiveOrdersInMonth(
-    hotelId: string,
-    monthStartAt: Date,
-    monthEndExclusiveAt: Date,
-    yearPrefix: string,
-  ): Promise<PaidOrdersFlowResult> {
-    const uniqueOrderIds = new Set<string>();
-    let awaitingCheckInOrdersCount = 0;
-    let checkedInOrdersCount = 0;
-    let checkedOutCompletedOrdersCount = 0;
-    let noShowPaidOrdersCount = 0;
-    let totalPaidValueVnd = 0;
-    const dailyCounts = new Map<string, number>();
-
-    const rows = (await this.dataSource
-      .query(
-        `SELECT
-           b.id AS bookingId,
-           b.status AS status,
-           b.estimated_total AS estimatedTotal,
-           b.created_at AS createdAt,
-           EXISTS (
-             SELECT 1 FROM payment_transactions pt
-             WHERE pt.booking_id = b.id
-               AND pt.status IN ('PAID', 'PAID_REQUIRES_REVIEW')
-           ) AS hasPaidTx
-         FROM bookings b
-         WHERE b.hotel_id = ?
-           AND b.created_at >= ?
-           AND b.created_at < ?
-           AND b.status NOT IN ('CANCELLED', 'REJECTED', 'PAYMENT_PENDING', 'PAYMENT_EXPIRED', 'PAYMENT_FAILED', 'PAYMENT_REVIEW')
-           AND (
-             b.status IN ('CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'NO_SHOW', 'CLOSED_NO_SHOW')
-             OR (
-               b.status = 'PENDING'
-               AND EXISTS (
-                 SELECT 1 FROM payment_transactions pt2
-                 WHERE pt2.booking_id = b.id
-                   AND pt2.status IN ('PAID', 'PAID_REQUIRES_REVIEW')
-               )
-             )
-           )
-         ORDER BY b.created_at ASC, b.id ASC`,
-        [hotelId, monthStartAt, monthEndExclusiveAt],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
-
-    for (const row of rows) {
-      const bid = String(row.bookingId || '').trim();
-      if (!bid || uniqueOrderIds.has(bid)) {
-        continue;
-      }
-
-      const status = String(row.status || '').toUpperCase();
-      if (
-        status === 'CANCELLED' ||
-        status === 'REJECTED' ||
-        status === 'PAYMENT_PENDING' ||
-        status === 'PAYMENT_EXPIRED' ||
-        status === 'PAYMENT_FAILED' ||
-        status === 'PAYMENT_REVIEW'
-      ) {
-        continue;
-      }
-      if (status === 'PENDING' && !Boolean(Number(row.hasPaidTx))) {
-        continue;
-      }
-
-      const createdAt = new Date(row.createdAt as string | Date);
-      if (
-        Number.isNaN(createdAt.getTime()) ||
-        createdAt.getTime() < monthStartAt.getTime() ||
-        createdAt.getTime() >= monthEndExclusiveAt.getTime()
-      ) {
-        continue;
-      }
-      const localDate = toLocalHotelDate(createdAt, DEFAULT_HOTEL_TZ);
-      if (!localDate.startsWith(yearPrefix)) {
-        continue;
-      }
-
-      // Ghi nhận đúng 1 lần duy nhất cho hóa đơn này bất kể có bao nhiêu vé VE001..VE00N hay đã qua mấy bước trạng thái
-      uniqueOrderIds.add(bid);
-      totalPaidValueVnd += Math.max(0, Math.round(Number(row.estimatedTotal || 0)));
-      dailyCounts.set(localDate, (dailyCounts.get(localDate) || 0) + 1);
-
-      if (status === 'COMPLETED') {
-        checkedOutCompletedOrdersCount += 1;
-      } else if (status === 'CHECKED_IN') {
-        checkedInOrdersCount += 1;
-      } else if (status === 'NO_SHOW' || status === 'CLOSED_NO_SHOW') {
-        noShowPaidOrdersCount += 1;
-      } else {
-        // PENDING (đã thanh toán) hoặc CONFIRMED (chưa tới/chưa làm check-in)
-        awaitingCheckInOrdersCount += 1;
-      }
-    }
-
-    return {
-      uniqueOrderIds,
-      awaitingCheckInOrdersCount,
-      checkedInOrdersCount,
-      checkedOutCompletedOrdersCount,
-      noShowPaidOrdersCount,
+      totalOrdersCount: inMonth.length,
+      ...total,
+      paidPercentage: percent(total.paidOrdersCount),
+      cancelledPercentage: percent(total.cancelledOrdersCount),
+      failedPercentage: percent(total.failedOrdersCount),
       totalPaidValueVnd,
-      dailyCounts,
-    };
-  }
-
-  /**
-   * HÀM ĐỘC LẬP LUỒNG 2:
-   * Quét và khử trùng duy nhất theo `booking.id` tất cả hóa đơn BỊ HỦY BỎ (`status = 'CANCELLED'`) trong tháng.
-   * - Bao gồm cả:
-   *   1) Hóa đơn khách đã gửi đơn thanh toán nhưng chưa thanh toán rồi hủy bỏ (`!wasPaidBeforeCancel`).
-   *   2) Hóa đơn đã từng thanh toán thành công (từng được +1 bên Đã thanh toán) nhưng sau đó bị hủy bỏ
-   *      (`wasPaidBeforeCancel` -> tự động đã giảm -1 ở hàm Luồng 1 và tăng +1 tại hàm Luồng 2 này).
-   */
-  private async collectCancelledOrdersInMonth(
-    hotelId: string,
-    monthStartAt: Date,
-    monthEndExclusiveAt: Date,
-    yearPrefix: string,
-  ): Promise<CancelledOrdersFlowResult> {
-    const uniqueOrderIds = new Set<string>();
-    let cancelledUnpaidOrdersCount = 0;
-    let cancelledAfterPaidOrdersCount = 0;
-    let totalCancelledValueVnd = 0;
-    const dailyTotalCounts = new Map<string, number>();
-    const dailyUnpaidCounts = new Map<string, number>();
-    const dailyAfterPaidCounts = new Map<string, number>();
-
-    const rows = (await this.dataSource
-      .query(
-        `SELECT
-           b.id AS bookingId,
-           b.status AS status,
-           b.estimated_total AS estimatedTotal,
-           b.created_at AS createdAt,
-           EXISTS (
-             SELECT 1 FROM payment_transactions pt
-             WHERE pt.booking_id = b.id
-               AND pt.status IN ('PAID', 'PAID_REQUIRES_REVIEW', 'REFUND_PENDING', 'REFUNDED')
-           ) AS hadPaidOrRefundTx
-         FROM bookings b
-         WHERE b.hotel_id = ?
-           AND b.created_at >= ?
-           AND b.created_at < ?
-           AND b.status = 'CANCELLED'
-         ORDER BY b.created_at ASC, b.id ASC`,
-        [hotelId, monthStartAt, monthEndExclusiveAt],
-      )
-      .catch(() => [])) as Array<Record<string, unknown>>;
-
-    for (const row of rows) {
-      const bid = String(row.bookingId || '').trim();
-      if (!bid || uniqueOrderIds.has(bid)) {
-        continue;
-      }
-
-      const status = String(row.status || '').toUpperCase();
-      if (status !== 'CANCELLED') {
-        continue;
-      }
-
-      const createdAt = new Date(row.createdAt as string | Date);
-      if (
-        Number.isNaN(createdAt.getTime()) ||
-        createdAt.getTime() < monthStartAt.getTime() ||
-        createdAt.getTime() >= monthEndExclusiveAt.getTime()
-      ) {
-        continue;
-      }
-      const localDate = toLocalHotelDate(createdAt, DEFAULT_HOTEL_TZ);
-      if (!localDate.startsWith(yearPrefix)) {
-        continue;
-      }
-
-      uniqueOrderIds.add(bid);
-      totalCancelledValueVnd += Math.max(0, Math.round(Number(row.estimatedTotal || 0)));
-      dailyTotalCounts.set(localDate, (dailyTotalCounts.get(localDate) || 0) + 1);
-
-      const wasPaidBeforeCancel = Boolean(Number(row.hadPaidOrRefundTx));
-      if (wasPaidBeforeCancel) {
-        cancelledAfterPaidOrdersCount += 1;
-        dailyAfterPaidCounts.set(
-          localDate,
-          (dailyAfterPaidCounts.get(localDate) || 0) + 1,
-        );
-      } else {
-        cancelledUnpaidOrdersCount += 1;
-        dailyUnpaidCounts.set(localDate, (dailyUnpaidCounts.get(localDate) || 0) + 1);
-      }
-    }
-
-    return {
-      uniqueOrderIds,
-      cancelledUnpaidOrdersCount,
-      cancelledAfterPaidOrdersCount,
-      totalCancelledValueVnd,
-      dailyTotalCounts,
-      dailyUnpaidCounts,
-      dailyAfterPaidCounts,
+      surchargeVnd: totalSurchargeVnd,
+      stages: STAGES.map((stage) => ({
+        ...stage,
+        ordersCount: byStage.get(stage.key) || 0,
+        percentage: percent(byStage.get(stage.key) || 0),
+      })),
+      dailyTimeline: [...daily.values()],
     };
   }
 }

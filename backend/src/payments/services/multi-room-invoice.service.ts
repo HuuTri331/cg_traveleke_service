@@ -52,6 +52,7 @@ import {
   resolvePreBookingTierServiceSelections,
 } from '../../rooms/room-service-tier-policy';
 import { BookingServiceSnapshot } from '../../services/entities/booking-service-snapshot.entity';
+import { CustomerWalletService } from '../../customer-wallet/customer-wallet.service';
 import { RoomService, ServiceType } from '../../services/entities/room-service.entity';
 import { CheckoutRoomLineItemDto, CheckoutSessionDto } from '../dto/checkout-session.dto';
 import {
@@ -60,6 +61,11 @@ import {
 } from '../entities/payment-transaction.entity';
 import { VnpayService } from '../vnpay.service';
 import { BookingAbuseGuardService } from './booking-abuse-guard.service';
+import {
+  resolveRoomCapacity,
+  splitGuestsAcrossRooms,
+  type RoomCapacitySource,
+} from '../../rooms/room-occupancy-policy';
 
 const POST_PAYMENT_BOOKING_STATUSES: BookingStatus[] = [
   BookingStatus.PENDING,
@@ -164,6 +170,20 @@ function splitAmountAcrossCount(totalAmount: number, count: number): number[] {
   return shares;
 }
 
+/** Số khách ghi trên từng vé, không vé nào vượt sức chứa của phòng; mỗi vé có ít nhất 1 người lớn. */
+function splitTicketGuests(
+  adults: number,
+  children: number,
+  roomCount: number,
+  room: RoomCapacitySource,
+): Array<{ adults: number; children: number }> {
+  const capacity = Number(room.maxAdults) > 0 ? resolveRoomCapacity(room) : null;
+  const shares =
+    splitGuestsAcrossRooms(adults, children, roomCount, capacity) ||
+    splitGuestsAcrossRooms(Math.max(adults, roomCount), children, roomCount, null)!;
+  return shares.map((s) => ({ adults: Math.max(1, s.adults), children: s.children }));
+}
+
 @Injectable()
 export class MultiRoomInvoiceService {
   private readonly logger = new Logger(MultiRoomInvoiceService.name);
@@ -184,6 +204,8 @@ export class MultiRoomInvoiceService {
     private readonly outboxService: OutboxService,
     @Optional()
     private readonly abuseGuardService?: BookingAbuseGuardService,
+    @Optional()
+    private readonly walletService?: CustomerWalletService,
   ) {}
 
   computeMultiRoomRequestHash(dto: CheckoutSessionDto, userId: string): string {
@@ -208,7 +230,7 @@ export class MultiRoomInvoiceService {
       })
       .join('||');
     const quotePart = dto.quoteId ? `:${dto.quoteId}:${dto.quoteVersion ?? 1}` : '';
-    const raw = `MULTI:${userId}:${dto.hotelId ?? ''}:${dto.checkInAt}:${dto.checkOutAt}:${itemsCanonical}${quotePart}`;
+    const raw = `MULTI:${userId}:${dto.hotelId ?? ''}:${dto.checkInAt}:${dto.checkOutAt}:${itemsCanonical}${quotePart}${dto.useWalletBalance ? ':wallet' : ''}`;
     return crypto.createHash('sha256').update(raw).digest('hex');
   }
 
@@ -321,7 +343,6 @@ export class MultiRoomInvoiceService {
       typeof this.dataSource?.getRepository === 'function'
         ? this.dataSource.getRepository(PromotionCampaign)
         : null;
-    const campaignCeilingMap = new Map<string, number>();
     if (promoRepo && typeof promoRepo.find === 'function') {
       const rawActive = await promoRepo.find({
         where: {
@@ -339,13 +360,6 @@ export class MultiRoomInvoiceService {
           }
         } else {
           activeCampaigns.push(camp);
-          if (
-            camp.maxDiscountPerBooking !== null &&
-            camp.maxDiscountPerBooking !== undefined &&
-            Number(camp.maxDiscountPerBooking) > 0
-          ) {
-            campaignCeilingMap.set(String(camp.id), Math.round(Number(camp.maxDiscountPerBooking)));
-          }
         }
       }
       if (endedAny) {
@@ -356,8 +370,6 @@ export class MultiRoomInvoiceService {
     const checkInLocalDate = toLocalHotelDate(checkIn, 'Asia/Ho_Chi_Minh');
     const checkOutLocalDate = toLocalHotelDate(checkOut, 'Asia/Ho_Chi_Minh');
     const stayNightsCount = enumerateStayNights(checkInLocalDate, checkOutLocalDate).length;
-
-    const remainingCampaignCeiling = new Map<string, number>(campaignCeilingMap);
 
     const allNightlyLines: NightlyPriceLine[] = [];
     const mergedServiceLinesMap = new Map<string, QuotedServiceLine>();
@@ -466,20 +478,6 @@ export class MultiRoomInvoiceService {
         }
       }
 
-      // Truyền trần ngân sách/đơn còn lại của từng chiến dịch sang dòng kế tiếp để không vượt trần trên toàn hóa đơn (BU04)
-      const scopedCampaignsForLine = activeCampaigns.map((camp) => {
-        const cid = String(camp.id);
-        if (!remainingCampaignCeiling.has(cid)) return camp;
-        const left = remainingCampaignCeiling.get(cid)!;
-        return Object.assign(Object.create(Object.getPrototypeOf(camp)), camp, {
-          maxDiscountPerBooking: left,
-        }) as PromotionCampaign;
-      });
-      const eligibleScopedCampaigns = scopedCampaignsForLine.filter((camp) => {
-        const cid = String(camp.id);
-        return !remainingCampaignCeiling.has(cid) || remainingCampaignCeiling.get(cid)! > 0;
-      });
-
       const lineQuote = computeBundledInvoiceQuote({
         hotelId: resolvedHotelId,
         roomId: String(room.id),
@@ -490,7 +488,7 @@ export class MultiRoomInvoiceService {
         totalGuests: capCheck.totalGuests,
         checkInAt: checkIn,
         checkOutAt: checkOut,
-        activeCampaigns: eligibleScopedCampaigns,
+        activeCampaigns,
         selectedServices: effectiveSelectedServices,
         serviceCatalog,
         orderCreatedAt: orderNow,
@@ -499,12 +497,6 @@ export class MultiRoomInvoiceService {
       for (const applied of lineQuote.appliedCampaigns || []) {
         const cid = String(applied.campaignId);
         const disc = Math.max(0, Math.round(Number(applied.discountAmount || 0)));
-        if (remainingCampaignCeiling.has(cid)) {
-          remainingCampaignCeiling.set(
-            cid,
-            Math.max(0, remainingCampaignCeiling.get(cid)! - disc),
-          );
-        }
         const prev = mergedCampaignsMap.get(cid);
         if (prev) {
           prev.discountAmount += disc;
@@ -567,8 +559,12 @@ export class MultiRoomInvoiceService {
       // Sinh từng mã vé VE001, VE002... cho mỗi buồng trong dòng này với phân bổ tiền chính xác tuyệt đối
       const roomGrossShares = splitAmountAcrossCount(lineQuote.roomBaseTotal, lineRoomCount);
       const roomDiscShares = splitAmountAcrossCount(lineQuote.roomDiscountTotal, lineRoomCount);
-      const adultsShares = splitAmountAcrossCount(capCheck.adultsCount, lineRoomCount);
-      const childrenShares = splitAmountAcrossCount(capCheck.childrenCount, lineRoomCount);
+      const guestShares = splitTicketGuests(
+        capCheck.adultsCount,
+        capCheck.childrenCount,
+        lineRoomCount,
+        room,
+      );
 
       // Phân bổ dịch vụ từng vé theo đúng perRoomBreakdown (nếu có roomQuantities riêng từng phòng) hoặc chia đều nguyên đồng
       const serviceLineById = new Map(
@@ -666,8 +662,8 @@ export class MultiRoomInvoiceService {
           clientItemId: item.clientItemId ? String(item.clientItemId) : null,
           roomTypeId: String(room.id),
           roomTypeName: room.name,
-          adultsCount: Math.max(1, adultsShares[rIdx] || 1),
-          childrenCount: Math.max(0, childrenShares[rIdx] || 0),
+          adultsCount: guestShares[rIdx].adults,
+          childrenCount: guestShares[rIdx].children,
           guestName: guestNameRaw && guestNameRaw.trim() ? guestNameRaw.trim() : null,
           roomGrossAmount: rGross,
           roomDiscountAmount: rDisc,
@@ -891,7 +887,7 @@ export class MultiRoomInvoiceService {
           if (existingPayment && existingPayment.status === PaymentTransactionStatus.PENDING) {
             const vnpayUrlData = this.vnpayService.buildPaymentUrl({
               txnRef: existingPayment.txnRef,
-              amount: Number(existingBooking.estimatedTotal),
+              amount: Number(existingPayment.amount),
               orderInfo: `Thanh toan hoa don ${existingBooking.bookingCode}`,
               ipAddr: clientIp,
               createDate: existingPayment.createdAt,
@@ -918,7 +914,7 @@ export class MultiRoomInvoiceService {
               holdExpiresAt:
                 hold?.holdExpiresAt?.toISOString() ||
                 new Date(Date.now() + 20 * 60 * 1000).toISOString(),
-              amount: Number(existingBooking.estimatedTotal),
+              amount: Number(existingPayment.amount),
               totalRooms: existingBooking.requestedRoomCount,
               tickets: existingTickets,
               isIdempotentReplay: true,
@@ -1036,6 +1032,10 @@ export class MultiRoomInvoiceService {
       [dto.specialRequest?.trim(), ...metaNotes].filter(Boolean).join(' | ') || null;
 
     // 3. Một giao dịch DB nguyên tử: Tạo Hóa đơn + Các dòng hạng phòng + Bộ mã vé VE001..VE00N + Snapshot dịch vụ + Giữ chỗ toàn đoàn + 1 Giao dịch VNPay
+    if (dto.useWalletBalance) {
+      await this.walletService?.releaseAbandonedHolds(userId);
+    }
+
     const sessionResult = await runWithDeadlockRetry(
       this.dataSource,
       async (manager: EntityManager) => {
@@ -1297,9 +1297,20 @@ export class MultiRoomInvoiceService {
 
         // Duy nhất 1 lần thu VNPay cho toàn bộ hóa đơn
         const txnRef = `${savedBooking.bookingCode}-A01`;
+        const walletAmount =
+          dto.useWalletBalance && this.walletService
+            ? await this.walletService.reserveForPayment(manager, {
+                bookingId: savedBooking.id,
+                userId,
+                txnRef,
+                invoiceTotal: computation.payableTotal,
+                isNewBooking: true,
+              })
+            : 0;
+        const gatewayAmount = computation.payableTotal - walletAmount;
         const vnpayUrlData = this.vnpayService.buildPaymentUrl({
           txnRef,
-          amount: computation.payableTotal,
+          amount: gatewayAmount,
           orderInfo: `Thanh toan hoa don ${savedBooking.bookingCode}`,
           ipAddr: clientIp,
           createDate: new Date(),
@@ -1311,7 +1322,7 @@ export class MultiRoomInvoiceService {
             provider: 'VNPAY',
             attemptNo: 1,
             txnRef,
-            amount: computation.payableTotal.toFixed(2),
+            amount: gatewayAmount.toFixed(2),
             currency: 'VND',
             status: PaymentTransactionStatus.PENDING,
             gatewayExpireAt: vnpayUrlData.paymentCutoffAt,
@@ -1328,7 +1339,7 @@ export class MultiRoomInvoiceService {
             bookingCode: savedBooking.bookingCode,
             paymentId: savedPayment.id,
             txnRef,
-            amount: computation.payableTotal,
+            amount: gatewayAmount,
             totalRooms: computation.totalRoomCount,
             ticketLabels: savedTickets.map((t) => t.ticketLabel),
             holdExpiresAt: hold.holdExpiresAt,
@@ -1339,6 +1350,8 @@ export class MultiRoomInvoiceService {
         return {
           booking: savedBooking,
           payment: savedPayment,
+          walletAmount,
+          gatewayAmount,
           tickets: savedTickets,
           paymentUrl: vnpayUrlData.paymentUrl,
           paymentCutoffAt: vnpayUrlData.paymentCutoffAt,
@@ -1358,7 +1371,9 @@ export class MultiRoomInvoiceService {
       paymentUrl: sessionResult.paymentUrl,
       paymentExpiresAt: sessionResult.paymentCutoffAt.toISOString(),
       holdExpiresAt: sessionResult.holdExpiresAt.toISOString(),
-      amount: computation.payableTotal,
+      amount: sessionResult.gatewayAmount,
+      invoiceTotal: computation.payableTotal,
+      walletAmount: sessionResult.walletAmount,
       totalRooms: computation.totalRoomCount,
       tickets: sessionResult.tickets,
       isIdempotentReplay: false,
@@ -1374,7 +1389,7 @@ export class MultiRoomInvoiceService {
     params: {
       booking: Booking;
       bookingRoomId?: string | null;
-      room: Pick<Room, 'id' | 'name'>;
+      room: Pick<Room, 'id' | 'name'> & RoomCapacitySource;
       roomCount: number;
       adultsCount: number;
       childrenCount: number;
@@ -1401,8 +1416,12 @@ export class MultiRoomInvoiceService {
       const roomDiscShares = splitAmountAcrossCount(params.roomDiscountTotal, count);
       const svcGrossShares = splitAmountAcrossCount(params.servicesGrossTotal, count);
       const svcDiscShares = splitAmountAcrossCount(params.servicesDiscountTotal, count);
-      const adultsShares = splitAmountAcrossCount(params.adultsCount, count);
-      const childrenShares = splitAmountAcrossCount(params.childrenCount, count);
+      const guestShares = splitTicketGuests(
+        params.adultsCount,
+        params.childrenCount,
+        count,
+        params.room,
+      );
 
       const saved: BookingOrderTicket[] = [];
       for (let i = 0; i < count; i++) {
@@ -1421,8 +1440,8 @@ export class MultiRoomInvoiceService {
           roomTypeName: params.room.name,
           allocatedUnitId: null,
           allocatedRoomNumber: null,
-          adultsCount: Math.max(1, adultsShares[i] || 1),
-          childrenCount: Math.max(0, childrenShares[i] || 0),
+          adultsCount: guestShares[i].adults,
+          childrenCount: guestShares[i].children,
           guestName: params.booking.contactName,
           roomGrossAmount: roomGrossShares[i].toFixed(2),
           roomDiscountAmount: roomDiscShares[i].toFixed(2),

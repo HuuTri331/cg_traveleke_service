@@ -7,6 +7,7 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
   forwardRef,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -38,12 +39,19 @@ import { PaymentAttemptService } from './services/payment-attempt.service';
 import { PaymentFinalizerService } from './services/payment-finalizer.service';
 import { PaymentReconciliationService } from './services/payment-reconciliation.service';
 import { RefundService } from './services/refund.service';
+import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
+import { RefundOrderService } from './services/refund-order.service';
+import { RefundOrderStatus } from './entities/booking-refund-order.entity';
 import {
   AUTO_CANCEL_UNPAID_2H_TAG,
   BookingAbuseGuardService,
   MAX_ABANDONED_HOLD_STRIKES,
   UNPAID_ABANDON_CANCEL_MS,
 } from './services/booking-abuse-guard.service';
+import {
+  EXTRA_GUEST_TXN_PREFIX,
+  ExtraGuestSurchargeService,
+} from '../extra-guest-surcharge/extra-guest-surcharge.service';
 import { InStayVnpayServiceOrderService } from '../promotions/in-stay-vnpay-service-order.service';
 import {
   RetryPaymentPricingReconcilerService,
@@ -91,6 +99,13 @@ export class PaymentsService {
     private readonly inStayVnpayServiceOrderService?: InStayVnpayServiceOrderService,
     @Optional()
     private readonly retryPricingReconciler?: RetryPaymentPricingReconcilerService,
+    @Optional()
+    private readonly refundOrderService?: RefundOrderService,
+    @Optional()
+    private readonly walletService?: CustomerWalletService,
+    @Optional()
+    @Inject(forwardRef(() => ExtraGuestSurchargeService))
+    private readonly extraGuestSurchargeService?: ExtraGuestSurchargeService,
   ) {}
 
   /**
@@ -131,6 +146,13 @@ export class PaymentsService {
         queryParams,
         true,
       );
+    }
+
+    if (
+      String(txnRef || '').startsWith(EXTRA_GUEST_TXN_PREFIX) &&
+      this.extraGuestSurchargeService
+    ) {
+      return await this.extraGuestSurchargeService.processVnpayIpn(queryParams);
     }
 
     const vnpAmountRaw = Number(queryParams['vnp_Amount']);
@@ -535,6 +557,17 @@ export class PaymentsService {
         ? retryPricing.payableTotal
         : Number(booking.estimatedTotal);
 
+    let walletAmount = 0;
+    if (this.walletService) {
+      walletAmount = canRetryExpiredPayment
+        ? await this.walletService.previewRetryAmount({
+            bookingId,
+            userId: String(booking.userId),
+            invoiceTotal: effectiveEstimatedTotal,
+          })
+        : await this.walletService.getAmountOnBooking(this.dataSource.manager, bookingId);
+    }
+
     return {
       bookingId: booking.id,
       bookingCode: booking.bookingCode,
@@ -550,6 +583,8 @@ export class PaymentsService {
       holdExpiresAt: hold?.holdExpiresAt?.toISOString() || null,
       paymentCutoffAt: latestPayment?.gatewayExpireAt?.toISOString() || null,
       estimatedTotal: effectiveEstimatedTotal,
+      walletAmount,
+      gatewayAmount: effectiveEstimatedTotal - walletAmount,
       retryPricing,
       latestAttemptNo: latestPayment?.attemptNo || 0,
       vnpTransactionNo: paidTx?.vnpTransactionNo || latestPayment?.vnpTransactionNo || null,
@@ -576,6 +611,13 @@ export class PaymentsService {
         txnRef,
         user,
       );
+    }
+
+    if (
+      String(txnRef || '').startsWith(EXTRA_GUEST_TXN_PREFIX) &&
+      this.extraGuestSurchargeService
+    ) {
+      return await this.extraGuestSurchargeService.getPaymentStatusByTxnRef(txnRef, user);
     }
 
     const payment = await this.paymentRepo.findOne({
@@ -667,24 +709,6 @@ export class PaymentsService {
   }
 
   /**
-   * Hoàn tiền cho giao dịch
-   */
-  async refundPayment(
-    paymentId: string,
-    amount: number,
-    reason: string,
-    adminEmail = 'admin@traveleke.com',
-  ) {
-    return await this.refundService.processRefund({
-      paymentId,
-      txnRef: '',
-      amount,
-      reason,
-      createBy: adminEmail,
-    });
-  }
-
-  /**
    * Yêu cầu hoàn tiền theo bookingId (Admin)
    */
   async requestRefund(
@@ -702,12 +726,21 @@ export class PaymentsService {
         'Không tìm thấy giao dịch thanh toán thành công để hoàn tiền.',
       );
     }
-    return await this.refundService.processRefund({
-      paymentId: payment.id,
-      txnRef: payment.txnRef,
+    if (!this.refundOrderService) {
+      throw new ServiceUnavailableException('Chưa cấu hình bộ xử lý hoàn tiền.');
+    }
+    const order = await this.refundOrderService.createAdminRefund({
+      paymentId: String(payment.id),
       amount,
       reason,
-      createBy: adminId,
+      adminId,
     });
+    return {
+      message:
+        order.status === RefundOrderStatus.SETTLED
+          ? 'Tiền đã được hoàn về tài khoản khách.'
+          : 'Đã ghi nhận lệnh hoàn tiền. Hệ thống sẽ báo hoàn thành khi VNPay xác nhận tiền đã về tài khoản khách.',
+      data: order,
+    };
   }
 }

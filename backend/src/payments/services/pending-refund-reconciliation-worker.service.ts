@@ -1,34 +1,37 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
-import { DataSource, In, LessThanOrEqual } from 'typeorm';
+import { DataSource, EntityManager, In } from 'typeorm';
 import { Booking } from '../../bookings/entities/booking.entity';
+import {
+  BookingOrderTicket,
+  OrderTicketStatus,
+} from '../../bookings/entities/booking-order-ticket.entity';
 import { BookingRoom } from '../../bookings/entities/booking-room.entity';
 import {
   BookingCancellationRequest,
   CancellationRequestStatus,
+  CancellationScope,
 } from '../../cancellations/entities/booking-cancellation-request.entity';
+import { BookingCancellationRequestTicket } from '../../cancellations/entities/booking-cancellation-request-ticket.entity';
 import { ReliableEmailNotificationService } from '../../mail/reliable-email-notification.service';
-import { RealtimeGateway } from '../../realtime/realtime.gateway';
 import { Room } from '../../rooms/entities/room.entity';
+import {
+  BookingRefundOrder,
+  RefundOrderStatus,
+} from '../entities/booking-refund-order.entity';
 import {
   PaymentTransaction,
   PaymentTransactionStatus,
 } from '../entities/payment-transaction.entity';
-import { VnpayService } from '../vnpay.service';
+import { createRefundOrderOnce, loadReservedRefundByPayment } from '../refund-ledger';
+import { RefundOrderService } from './refund-order.service';
 import { RefundService } from './refund.service';
 
 /**
- * WORKER ĐỘC LẬP ĐỐI SOÁT TỰ ĐỘNG CÁC GIAO DỊCH HOÀN TIỀN BỊ TREO (`REFUND_PENDING` / `UNKNOWN_RECONCILE`)
- *
- * - Tách riêng hoàn toàn khỏi luồng thanh toán đơn hàng mới và luồng duyệt hủy trực tiếp.
- * - Khi đơn đặt phòng được duyệt hủy hoàn tiền nhưng gặp sự cố rớt mạng / mất điện / cổng VNPay timeout
- *   khiến giao dịch bị treo ở `REFUND_PENDING` hoặc `UNKNOWN_RECONCILE`:
- *   1) Ngay khi mạng và máy chủ ổn định trở lại, Worker tự động kiểm tra:
- *      + Nếu lần gọi trước bị đứt kết nối giữa chừng (`UNKNOWN_RECONCILE`): gọi `vnpayService.queryDr` đối soát trước.
- *        - Nếu VNPay đã hoàn tiền rồi (`vnp_TransactionStatus` = `'05'` / `'06'`): chốt `REFUNDED` ngay mà KHÔNG hoàn trùng lần 2!
- *        - Nếu VNPay vẫn ở trạng thái thu bình thường (`'00'`, chưa từng nhận lệnh hoàn): xóa cờ treo tạm và thực thi hoàn tiền lại an toàn.
- *      + Nếu chưa từng gọi tới VNPay (mất điện trước khi Outbox chạy hoặc lỗi mạng): thực thi `refundService.processRefund` với khóa Idempotency cố định.
- *   2) Khi hoàn tiền thành công -> chốt `PaymentTransaction.status = REFUNDED` và kích hoạt `ReliableEmailNotificationService`
- *      gửi Gmail thông báo kết quả hủy đơn & hoàn tiền cho khách hàng (đánh dấu `SENT` để chỉ gửi đúng 1 lần duy nhất).
+ * Điều phối nền cho mọi khoản hoàn tiền đặt phòng:
+ * 1) nhận sự kiện outbox `refund.process` và đưa vào sổ lệnh hoàn (`booking_refund_orders`);
+ * 2) quét các lệnh đến hạn để gửi / đối soát lại với VNPay sau khi rớt mạng, mất điện;
+ * 3) chỉ gửi Gmail "hoàn tiền thành công" sau khi lệnh đã SETTLED, tức tiền đã về tài khoản khách.
+ * Việc gửi lệnh và chốt tiền nằm trọn trong RefundOrderService.
  */
 @Injectable()
 export class PendingRefundReconciliationWorkerService {
@@ -39,281 +42,214 @@ export class PendingRefundReconciliationWorkerService {
   constructor(
     private readonly dataSource: DataSource,
     private readonly refundService: RefundService,
-    private readonly vnpayService: VnpayService,
+    private readonly refundOrderService: RefundOrderService,
     @Optional()
     private readonly reliableEmailService?: ReliableEmailNotificationService,
-    @Optional()
-    private readonly realtimeGateway?: RealtimeGateway,
   ) {}
 
-  async sweepAndReconcileStuckRefunds(options?: {
-    minStaleSeconds?: number;
-    limit?: number;
-  }): Promise<{
+  async sweepAndReconcileStuckRefunds(options?: { limit?: number }): Promise<{
     scanned: number;
     settledCount: number;
     stillPendingCount: number;
   }> {
-    const minStaleSeconds = options?.minStaleSeconds ?? 15;
     const limit = options?.limit ?? 15;
-    const threshold = new Date(Date.now() - minStaleSeconds * 1000);
-
-    const paymentRepo = this.dataSource.getRepository(PaymentTransaction);
-    const stuckPayments =
-      (await paymentRepo.find({
-        where: [
-          {
-            status: PaymentTransactionStatus.REFUND_PENDING,
-            ...(minStaleSeconds > 0
-              ? { updatedAt: LessThanOrEqual(threshold) }
-              : {}),
-          },
-        ],
-        take: limit,
-        order: { id: 'ASC' },
-      })) || [];
-
-    let settledCount = 0;
-    let stillPendingCount = 0;
-
-    for (const payment of stuckPayments) {
-      const ok = await this.reconcileSingleStuckPaymentRefund(payment);
-      if (ok) settledCount += 1;
-      else stillPendingCount += 1;
-    }
-
-    return {
-      scanned: stuckPayments.length,
-      settledCount,
-      stillPendingCount,
-    };
-  }
-
-  async reconcileSingleStuckPaymentRefund(
-    payment: PaymentTransaction,
-  ): Promise<boolean> {
-    const bookingRepo = this.dataSource.getRepository(Booking);
-    const booking = await bookingRepo.findOne({
-      where: { id: String(payment.bookingId) },
-    });
-    if (!booking) return false;
-
-    let cancelReq: BookingCancellationRequest | null = null;
-    try {
-      const cancelRepo = this.dataSource.getRepository(BookingCancellationRequest);
-      if (cancelRepo && typeof cancelRepo.findOne === 'function') {
-        cancelReq = await cancelRepo.findOne({
-          where: {
-            bookingId: String(booking.id),
-            status: CancellationRequestStatus.APPROVED,
-          },
-          order: { id: 'DESC' },
-        });
-      }
-    } catch {
-      cancelReq = null;
-    }
-
-    const paidAmt = Math.max(0, Math.round(Number(payment.amount || 0)));
-    const alreadyRefunded = Math.max(
-      0,
-      Math.round(Number(payment.refundAmount || 0)),
-    );
-    const requestedRefundAmt = cancelReq
-      ? Math.max(0, Math.round(Number(cancelReq.refundAmount || 0)))
-      : paidAmt;
-    const remainingTarget = Math.max(0, requestedRefundAmt - alreadyRefunded);
-    const effectiveAmount = Math.min(
-      remainingTarget,
-      Math.max(0, paidAmt - alreadyRefunded),
-    );
-
-    // Nếu trước đó tiền đã hoàn đủ theo mức được duyệt nhưng chưa kịp gửi Gmail thông báo hoàn tiền (do sập nguồn đúng lúc xong refund)
-    if (effectiveAmount <= 0 && (alreadyRefunded > 0 || requestedRefundAmt === 0)) {
-      if (payment.status !== PaymentTransactionStatus.REFUNDED) {
-        payment.status = PaymentTransactionStatus.REFUNDED;
-        payment.refundedAt = payment.refundedAt || new Date();
-        await this.dataSource.getRepository(PaymentTransaction).save(payment);
-      }
-      await this.dispatchBookingRefundSuccessEmailOnce(
-        booking,
-        payment,
-        alreadyRefunded > 0 ? alreadyRefunded : requestedRefundAmt,
-        cancelReq?.reason || payment.refundNote || undefined,
-        payment.vnpTransactionNo || undefined,
-      );
-      return true;
-    }
-
-    const requestKey = cancelReq
-      ? `cancel:${cancelReq.id}`
-      : `cancel:${payment.txnRef}`;
-
-    const priorOutcome =
-      await this.refundService.getPersistedOrCachedOutcome(requestKey);
-
-    // Nếu lần trước gặp lỗi đứt mạng giữa chừng -> UNKNOWN_RECONCILE: BẮT BUỘC hỏi QueryDr của VNPay trước!
-    if (priorOutcome?.outcomeStatus === 'UNKNOWN_RECONCILE') {
-      const txDate = payment.payDate || payment.paidAt || payment.createdAt || new Date();
-      try {
-        const qdr = await this.vnpayService.queryDr({
-          txnRef: payment.txnRef,
-          transactionDate: new Date(txDate),
-        });
-
-        // Nếu mạng vẫn còn đang rớt (QueryDr trả về null / lỗi kết nối) -> đợi chu kỳ sau khi mạng ổn định
-        if (!qdr || !qdr.vnp_ResponseCode || qdr.vnp_ResponseCode === '99') {
-          this.logger.warn(
-            `[PendingRefundWorker] Mạng chưa ổn định khi đối soát QueryDr cho ${payment.txnRef}. Sẽ kiểm tra lại ở chu kỳ kế tiếp.`,
-          );
-          return false;
-        }
-
-        const vnpTxStatus = String(qdr.vnp_TransactionStatus || '');
-        // Mã 05 / 06 tại VNPay: Giao dịch đang/đã hoàn trả -> Chốt REFUNDED luôn mà không gọi refund lần 2!
-        if (qdr.vnp_ResponseCode === '00' && (vnpTxStatus === '05' || vnpTxStatus === '06')) {
-          const settled = await this.refundService.markSettledFromQueryDr({
-            paymentId: payment.id,
-            txnRef: payment.txnRef,
-            requestKey,
-            amount: effectiveAmount,
-            providerRef: qdr.vnp_TransactionNo
-              ? String(qdr.vnp_TransactionNo)
-              : undefined,
-            reason:
-              cancelReq?.reason ||
-              'Đối soát tự động xác nhận cổng VNPay đã hoàn tiền thành công',
-          });
-          this.realtimeGateway?.emitRefundStatusChanged({
-            paymentId: payment.id,
-            status: 'REFUNDED',
-            amount: effectiveAmount,
-          });
-          await this.dispatchBookingRefundSuccessEmailOnce(
-            booking,
-            payment,
-            effectiveAmount,
-            cancelReq?.reason || undefined,
-            settled.providerRef,
-          );
-          return true;
-        }
-
-        // Nếu QueryDr phản hồi 00 và trạng thái giao dịch gốc vẫn là 00 (chưa từng nhận lệnh hoàn):
-        // Xóa cờ UNKNOWN_RECONCILE để thực hiện gửi lệnh hoàn tiền an toàn ngay bên dưới!
-        if (qdr.vnp_ResponseCode === '00' && vnpTxStatus === '00') {
-          await this.refundService.clearUnknownReconcileOutcome(requestKey);
-        } else {
-          return false;
-        }
-      } catch {
-        return false;
-      }
-    }
-
-    // Thực hiện hoàn tiền qua RefundService (Idempotent theo requestKey)
-    const outcome = await this.refundService.processRefund({
-      paymentId: payment.id,
-      txnRef: payment.txnRef,
-      amount: effectiveAmount,
-      transactionNo: payment.vnpTransactionNo || undefined,
-      transactionDate:
-        payment.payDate || payment.paidAt || payment.createdAt || new Date(),
-      createBy: 'PENDING_REFUND_RECONCILE_WORKER',
-      reason:
-        cancelReq?.reason ||
-        'Đối soát & hoàn tất hoàn tiền tự động cho đơn hủy',
-      idempotencyKey: requestKey,
-    });
-
-    if (!outcome.success) {
-      return false;
-    }
-
-    // Đảm bảo PaymentTransaction chuyển dứt điểm sang REFUNDED
-    const paymentRepo = this.dataSource.getRepository(PaymentTransaction);
-    const freshPayment = await paymentRepo.findOne({
-      where: { id: payment.id },
-    });
-    if (freshPayment && freshPayment.status !== PaymentTransactionStatus.REFUNDED) {
-      freshPayment.status = PaymentTransactionStatus.REFUNDED;
-      freshPayment.refundAmount = Math.min(
-        paidAmt,
-        alreadyRefunded + effectiveAmount,
-      ).toFixed(2);
-      freshPayment.refundedAt = new Date();
-      await paymentRepo.save(freshPayment);
-    }
-
-    this.realtimeGateway?.emitRefundStatusChanged({
-      paymentId: payment.id,
-      status: 'REFUNDED',
-      amount: effectiveAmount,
-    });
-
-    await this.dispatchBookingRefundSuccessEmailOnce(
-      booking,
-      freshPayment || payment,
-      effectiveAmount,
-      cancelReq?.reason || undefined,
-      outcome.providerRef,
-    );
-
-    this.logger.log(
-      `[PendingRefundWorker] Đã đối soát hoàn tiền thành công & kích hoạt Gmail cho đơn #${booking.bookingCode} (${effectiveAmount.toLocaleString('vi-VN')}đ)`,
-    );
-    return true;
+    await this.adoptPaymentsWithoutRefundOrder(limit);
+    const { scanned, settledCount } = await this.refundOrderService.sweepDueOrders(limit);
+    return { scanned, settledCount, stillPendingCount: scanned - settledCount };
   }
 
   /**
-   * Tiện ích gọi từ Outbox `refund.process` ngay sau khi hoàn tiền thành công
+   * Outbox `refund.process`. Sự kiện do duyệt hủy đã có sẵn lệnh trong sổ; sự kiện thu trùng / hết phòng thì tạo ở đây.
    */
-  async dispatchBookingRefundSuccessEmailByIds(params: {
-    bookingId?: string | null;
-    paymentId?: string | null;
+  async handleRefundProcessEvent(payload: {
+    paymentId?: string | number | null;
     txnRef?: string | null;
-    refundAmount: number;
-    cancelReason?: string;
-    providerRef?: string;
+    requestId?: string | number | null;
+    amount?: string | number | null;
+    reason?: string | null;
   }): Promise<void> {
-    if (!this.reliableEmailService) return;
+    const requestId = payload.requestId ? String(payload.requestId) : null;
+    if (requestId) {
+      const existing = await this.dataSource
+        .getRepository(BookingRefundOrder)
+        .findOne({ where: { requestId } });
+      if (existing) {
+        await this.refundOrderService.processOrdersOfRequest(requestId);
+        return;
+      }
+    }
+
     const paymentRepo = this.dataSource.getRepository(PaymentTransaction);
-    const bookingRepo = this.dataSource.getRepository(Booking);
-
-    const payment = params.paymentId
-      ? await paymentRepo.findOne({ where: { id: String(params.paymentId) } })
-      : params.txnRef
-        ? await paymentRepo.findOne({ where: { txnRef: String(params.txnRef) } })
+    const payment = payload.paymentId
+      ? await paymentRepo.findOne({ where: { id: String(payload.paymentId) } })
+      : payload.txnRef
+        ? await paymentRepo.findOne({ where: { txnRef: String(payload.txnRef) } })
         : null;
-    if (!payment) return;
-
-    const targetBookingId = params.bookingId || payment.bookingId;
-    if (!targetBookingId) return;
-    const booking = await bookingRepo.findOne({
-      where: { id: String(targetBookingId) },
+    if (!payment) {
+      throw new Error(`Không tìm thấy giao dịch cần hoàn tiền (${payload.txnRef || payload.paymentId}).`);
+    }
+    const order = await this.ensureOrder(payment, {
+      idempotencyKey: requestId ? `cancel:${requestId}` : `refund:${payment.txnRef}`,
+      requestId,
+      amount: Number(payload.amount || payment.amount),
+      reason: payload.reason || null,
     });
-    if (!booking) return;
+    if (order) await this.refundOrderService.processOrder(String(order.id));
+  }
 
-    await this.dispatchBookingRefundSuccessEmailOnce(
-      booking,
-      payment,
-      Math.max(0, Math.round(Number(params.refundAmount || payment.refundAmount || 0))),
-      params.cancelReason,
-      params.providerRef,
-    );
+  /** Outbox `refund.settled`: tiền đã về, báo realtime và gửi Gmail đúng 1 lần. */
+  async handleRefundSettledEvent(refundOrderId: string): Promise<void> {
+    const order = await this.dataSource
+      .getRepository(BookingRefundOrder)
+      .findOne({ where: { id: String(refundOrderId) } });
+    if (!order || order.status !== RefundOrderStatus.SETTLED) return;
+    await this.refundOrderService.emitStatus(order);
+
+    const [booking, payment] = await Promise.all([
+      this.dataSource
+        .getRepository(Booking)
+        .findOne({ where: { id: String(order.bookingId) } }),
+      this.dataSource
+        .getRepository(PaymentTransaction)
+        .findOne({ where: { id: String(order.paymentId) } }),
+    ]);
+    if (booking && payment) await this.dispatchRefundSettledEmailOnce(booking, payment, order);
   }
 
   /**
-   * Gửi Gmail thông báo hủy đơn & hoàn tiền thành công đúng 1 lần duy nhất (chống gửi trùng bằng dispatchKey)
+   * Giao dịch REFUND_PENDING từ trước khi có sổ lệnh hoàn: đưa vào sổ, giữ nguyên kết quả gửi cổng đã lưu
+   * để không gửi lại lệnh mà VNPay có thể đã nhận.
    */
-  async dispatchBookingRefundSuccessEmailOnce(
+  private async adoptPaymentsWithoutRefundOrder(limit: number): Promise<void> {
+    const pending = await this.dataSource
+      .getRepository(PaymentTransaction)
+      .createQueryBuilder('p')
+      .where('p.status = :status', { status: PaymentTransactionStatus.REFUND_PENDING })
+      .andWhere(
+        'NOT EXISTS (SELECT 1 FROM booking_refund_orders o WHERE o.payment_id = p.id)',
+      )
+      .orderBy('p.id', 'ASC')
+      .take(limit)
+      .getMany();
+
+    for (const payment of pending) {
+      const request = await this.dataSource.getRepository(BookingCancellationRequest).findOne({
+        where: {
+          bookingId: String(payment.bookingId),
+          status: CancellationRequestStatus.APPROVED,
+        },
+        order: { id: 'DESC' },
+      });
+      const idempotencyKey = request ? `cancel:${request.id}` : `cancel:${payment.txnRef}`;
+      const prior = await this.refundService.getPersistedOrCachedOutcome(idempotencyKey);
+      await this.ensureOrder(payment, {
+        idempotencyKey,
+        requestId: request ? String(request.id) : null,
+        amount: request ? Number(request.refundAmount) : Number(payment.amount),
+        reason: request?.reason || payment.refundNote,
+        priorStatus:
+          prior?.outcomeStatus === 'UNKNOWN_RECONCILE'
+            ? RefundOrderStatus.UNKNOWN
+            : prior?.success
+              ? RefundOrderStatus.ACCEPTED
+              : undefined,
+        priorProviderRef: prior?.providerRef,
+      });
+    }
+  }
+
+  private async ensureOrder(
+    payment: PaymentTransaction,
+    input: {
+      idempotencyKey: string;
+      requestId: string | null;
+      amount: number;
+      reason: string | null;
+      priorStatus?: RefundOrderStatus.UNKNOWN | RefundOrderStatus.ACCEPTED;
+      priorProviderRef?: string;
+    },
+  ): Promise<BookingRefundOrder | null> {
+    return await this.dataSource.transaction(async (manager: EntityManager) => {
+      const locked = await manager.getRepository(PaymentTransaction).findOne({
+        where: { id: String(payment.id) },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!locked) return null;
+
+      const repo = manager.getRepository(BookingRefundOrder);
+      const existing = await repo.findOne({
+        where: { idempotencyKey: input.idempotencyKey },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (existing) return existing;
+
+      const reserved = await loadReservedRefundByPayment(manager, [String(locked.id)]);
+      const refundable =
+        Math.round(Number(locked.amount || 0)) -
+        Math.round(Number(locked.refundAmount || 0)) -
+        (reserved.get(String(locked.id)) || 0);
+      const amount = Math.min(Math.round(Number(input.amount || 0)), refundable);
+      if (amount <= 0) {
+        this.logger.warn(
+          `[PendingRefundWorker] Giao dịch ${locked.txnRef} không còn khoản nào cần hoàn, bỏ qua.`,
+        );
+        return null;
+      }
+
+      const order = await createRefundOrderOnce(manager, {
+        idempotencyKey: input.idempotencyKey,
+        requestId: input.requestId,
+        bookingId: String(locked.bookingId),
+        paymentId: String(locked.id),
+        txnRef: locked.txnRef,
+        amount,
+        reason: input.reason,
+      });
+      if (input.priorStatus) {
+        order.status = input.priorStatus;
+        order.providerRef = input.priorProviderRef || null;
+        order.sendCount = 1;
+        order.lastSentAt = locked.updatedAt || new Date();
+        if (input.priorStatus === RefundOrderStatus.UNKNOWN) order.hadUnknownSend = 1;
+        else order.acceptedAt = locked.updatedAt || new Date();
+        await repo.save(order);
+      }
+      return order;
+    });
+  }
+
+  /** Gmail báo tiền đã về, nêu rõ vé nào đã hủy và vé nào còn hiệu lực. */
+  private async dispatchRefundSettledEmailOnce(
     booking: Booking,
     payment: PaymentTransaction,
-    refundAmount: number,
-    cancelReason?: string,
-    providerRef?: string,
+    order: BookingRefundOrder,
   ): Promise<void> {
     if (!this.reliableEmailService) return;
+
+    const request = order.requestId
+      ? await this.dataSource
+          .getRepository(BookingCancellationRequest)
+          .findOne({ where: { id: String(order.requestId) } })
+      : null;
+    const isPartial = request?.scope === CancellationScope.PARTIAL;
+    let cancelledTickets: string[] = [];
+    let keptTickets: string[] = [];
+    if (isPartial) {
+      const [requestTickets, bookingTickets] = await Promise.all([
+        this.dataSource.getRepository(BookingCancellationRequestTicket).find({
+          where: { requestId: String(order.requestId) },
+          order: { id: 'ASC' },
+        }),
+        this.dataSource.getRepository(BookingOrderTicket).find({
+          where: { bookingId: String(booking.id) },
+          order: { ticketIndex: 'ASC' },
+        }),
+      ]);
+      cancelledTickets = requestTickets.map((t) => `${t.ticketLabel} (${t.roomTypeName})`);
+      keptTickets = bookingTickets
+        .filter((t) => t.ticketStatus !== OrderTicketStatus.CANCELLED)
+        .map((t) => `${t.ticketLabel} (${t.roomTypeName})`);
+    }
 
     let recipientEmail: string | null = booking.contactEmail || null;
     let hotelName: string | undefined;
@@ -360,7 +296,7 @@ export class PendingRefundReconciliationWorkerService {
     }
 
     await this.reliableEmailService.enqueueOrSendOnce({
-      dispatchKey: `BOOKING_CANCELLED_REFUNDED:booking:${booking.id}:tx:${payment.id}`,
+      dispatchKey: `BOOKING_CANCELLED_REFUNDED:refund-order:${order.id}`,
       notificationKind: 'BOOKING_CANCELLED_REFUNDED',
       recipientEmail,
       bookingId: String(booking.id),
@@ -368,13 +304,16 @@ export class PendingRefundReconciliationWorkerService {
       payload: {
         bookingCode: booking.bookingCode,
         contactName: booking.contactName || 'Quý khách',
-        refundAmount,
+        refundAmount: Math.round(Number(order.amount || 0)),
+        refundKind: isPartial ? 'PARTIAL' : request ? 'FULL' : 'PAYMENT_ONLY',
+        cancelledTickets,
+        keptTickets,
         hotelName,
         roomSummary,
         vnpTransactionNo: payment.vnpTransactionNo || undefined,
-        providerRef: providerRef || payment.vnpTransactionNo || payment.txnRef,
-        cancelReason,
-        refundedAt: payment.refundedAt || new Date().toISOString(),
+        providerRef: order.providerRef || undefined,
+        cancelReason: order.reason || undefined,
+        refundedAt: order.settledAt || new Date().toISOString(),
       },
     });
   }

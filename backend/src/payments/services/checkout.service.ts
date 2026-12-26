@@ -45,6 +45,7 @@ import { RoomService, ServiceType } from '../../services/entities/room-service.e
 import { BookingServiceSnapshot } from '../../services/entities/booking-service-snapshot.entity';
 import { BookingAbuseGuardService } from './booking-abuse-guard.service';
 import { MultiRoomInvoiceService } from './multi-room-invoice.service';
+import { CustomerWalletService } from '../../customer-wallet/customer-wallet.service';
 import {
   loadEffectiveRoomTierCatalogFromDataSource,
   resolvePreBookingTierServiceSelections,
@@ -83,6 +84,8 @@ export class CheckoutService {
     private readonly abuseGuardService?: BookingAbuseGuardService,
     @Optional()
     private readonly multiRoomInvoiceService?: MultiRoomInvoiceService,
+    @Optional()
+    private readonly walletService?: CustomerWalletService,
   ) {}
 
   /**
@@ -104,7 +107,7 @@ export class CheckoutService {
             )
             .join(',')}]`
         : '';
-    const payload = `${userId}:${dto.roomId}:${dto.checkInAt}:${dto.checkOutAt}:${dto.roomCount}:${dto.totalGuests}${childrenPart}${servicesPart}${quotePart}`;
+    const payload = `${userId}:${dto.roomId}:${dto.checkInAt}:${dto.checkOutAt}:${dto.roomCount}:${dto.totalGuests}${childrenPart}${servicesPart}${quotePart}${dto.useWalletBalance ? ':wallet' : ''}`;
     return crypto.createHash('sha256').update(payload).digest('hex');
   }
 
@@ -243,7 +246,7 @@ export class CheckoutService {
           if (existingPayment && existingPayment.status === PaymentTransactionStatus.PENDING) {
             const vnpayUrlData = this.vnpayService.buildPaymentUrl({
               txnRef: existingPayment.txnRef,
-              amount: Number(existingBooking.estimatedTotal),
+              amount: Number(existingPayment.amount),
               orderInfo: `Thanh toan don hang ${existingBooking.bookingCode}`,
               ipAddr: clientIp,
               createDate: existingPayment.createdAt,
@@ -261,7 +264,7 @@ export class CheckoutService {
               holdExpiresAt:
                 hold?.holdExpiresAt?.toISOString() ||
                 new Date(Date.now() + 20 * 60 * 1000).toISOString(),
-              amount: Number(existingBooking.estimatedTotal),
+              amount: Number(existingPayment.amount),
               isIdempotentReplay: true,
             };
           }
@@ -541,6 +544,10 @@ export class CheckoutService {
     const composedSpecialRequest = [dto.specialRequest?.trim(), ...invoiceMetaNotes]
       .filter(Boolean)
       .join(' | ') || null;
+
+    if (dto.useWalletBalance) {
+      await this.walletService?.releaseAbandonedHolds(userId);
+    }
 
     const sessionResult = await runWithDeadlockRetry(
       this.dataSource,
@@ -885,9 +892,20 @@ export class CheckoutService {
 
         // Tạo PaymentTransaction Attempt 1
         const txnRef = `${savedBooking.bookingCode}-A01`;
+        const walletAmount =
+          dto.useWalletBalance && this.walletService
+            ? await this.walletService.reserveForPayment(manager, {
+                bookingId: savedBooking.id,
+                userId,
+                txnRef,
+                invoiceTotal: subtotal,
+                isNewBooking: true,
+              })
+            : 0;
+        const gatewayAmount = subtotal - walletAmount;
         const vnpayUrlData = this.vnpayService.buildPaymentUrl({
           txnRef,
-          amount: subtotal,
+          amount: gatewayAmount,
           orderInfo: `Thanh toan don hang ${savedBooking.bookingCode}`,
           ipAddr: clientIp,
           createDate: new Date(),
@@ -898,7 +916,7 @@ export class CheckoutService {
           provider: 'VNPAY',
           attemptNo: 1,
           txnRef,
-          amount: subtotal.toFixed(2),
+          amount: gatewayAmount.toFixed(2),
           currency: 'VND',
           status: PaymentTransactionStatus.PENDING,
           gatewayExpireAt: vnpayUrlData.paymentCutoffAt,
@@ -916,7 +934,7 @@ export class CheckoutService {
             bookingCode: savedBooking.bookingCode,
             paymentId: savedPayment.id,
             txnRef,
-            amount: subtotal,
+            amount: gatewayAmount,
             holdExpiresAt: hold.holdExpiresAt,
             paymentCutoffAt: vnpayUrlData.paymentCutoffAt,
           },
@@ -925,6 +943,8 @@ export class CheckoutService {
         return {
           booking: savedBooking,
           payment: savedPayment,
+          walletAmount,
+          gatewayAmount,
           paymentUrl: vnpayUrlData.paymentUrl,
           paymentCutoffAt: vnpayUrlData.paymentCutoffAt,
           holdExpiresAt: hold.holdExpiresAt,
@@ -941,7 +961,9 @@ export class CheckoutService {
       paymentUrl: sessionResult.paymentUrl,
       paymentExpiresAt: sessionResult.paymentCutoffAt.toISOString(),
       holdExpiresAt: sessionResult.holdExpiresAt.toISOString(),
-      amount: subtotal,
+      amount: sessionResult.gatewayAmount,
+      invoiceTotal: subtotal,
+      walletAmount: sessionResult.walletAmount,
       isIdempotentReplay: false,
     };
   }

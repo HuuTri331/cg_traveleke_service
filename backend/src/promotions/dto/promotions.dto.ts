@@ -78,7 +78,8 @@ export class PackageConfigDto {
 
 export class CreatePromotionCampaignDto {
   @IsString() @IsNotEmpty() hotelId!: string;
-  @IsString() @IsNotEmpty() code!: string;
+  // Bỏ trống thì hệ thống tự sinh mã từ tên chương trình.
+  @IsString() @IsOptional() code?: string;
   @IsString() @IsNotEmpty() name!: string;
   @IsString() @IsOptional() description?: string;
   @IsIn(['ROOM_RENTAL', 'ROOM_SERVICE']) @IsOptional() promotionKind?: 'ROOM_RENTAL' | 'ROOM_SERVICE';
@@ -98,18 +99,9 @@ export class CreatePromotionCampaignDto {
   @IsString() @IsNotEmpty() stayStartDate!: string;
   @IsString() @IsOptional() stayEndExclusiveDate?: string;
   @IsString() @IsOptional() stayEndDate?: string;
-  @IsString() @IsOptional() bookableStartAt?: string;
-  @IsString() @IsOptional() bookableEndAt?: string;
-  @IsInt() @Min(0) @Max(24) @IsOptional() serviceStartHour?: number;
-  @IsInt() @Min(0) @Max(24) @IsOptional() serviceEndHour?: number;
   @IsEnum(PromotionDiscountType) @IsOptional() discountType?: PromotionDiscountType;
   @IsNumber() @Min(0) discountValue!: number;
   @IsNumber() @Min(0) @IsOptional() floorPrice?: number;
-  @IsNumber() @Min(0) @IsOptional() maxDiscountPerNight?: number;
-  @IsNumber() @Min(0) @IsOptional() maxDiscountPerBooking?: number;
-  @IsInt() @Min(1) @IsOptional() minNights?: number;
-  @IsInt() @Min(1) @IsOptional() minRooms?: number;
-  @IsInt() @Min(1) @IsOptional() minGuests?: number;
   @IsNumber() @Min(0) @IsOptional() minOrderAmount?: number;
   @IsEnum(BenefitKind) @IsOptional() benefitKind?: BenefitKind;
   @IsBoolean() @IsOptional() existingBookingsEligible?: boolean;
@@ -143,18 +135,9 @@ export class UpdatePromotionCampaignDto {
   @IsString() @IsOptional() stayStartDate?: string;
   @IsString() @IsOptional() stayEndExclusiveDate?: string;
   @IsString() @IsOptional() stayEndDate?: string;
-  @IsString() @IsOptional() bookableStartAt?: string | null;
-  @IsString() @IsOptional() bookableEndAt?: string | null;
-  @IsInt() @Min(0) @Max(24) @IsOptional() serviceStartHour?: number | null;
-  @IsInt() @Min(0) @Max(24) @IsOptional() serviceEndHour?: number | null;
   @IsEnum(PromotionDiscountType) @IsOptional() discountType?: PromotionDiscountType;
   @IsNumber() @Min(0) @IsOptional() discountValue?: number;
   @IsNumber() @Min(0) @IsOptional() floorPrice?: number;
-  @IsNumber() @Min(0) @IsOptional() maxDiscountPerNight?: number | null;
-  @IsNumber() @Min(0) @IsOptional() maxDiscountPerBooking?: number | null;
-  @IsInt() @Min(1) @IsOptional() minNights?: number;
-  @IsInt() @Min(1) @IsOptional() minRooms?: number;
-  @IsInt() @Min(1) @IsOptional() minGuests?: number;
   @IsNumber() @Min(0) @IsOptional() minOrderAmount?: number;
   @IsEnum(BenefitKind) @IsOptional() benefitKind?: BenefitKind;
   @IsBoolean() @IsOptional() existingBookingsEligible?: boolean;

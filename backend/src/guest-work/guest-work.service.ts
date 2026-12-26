@@ -8,6 +8,10 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { assertBookingOperator } from '../bookings/services/booking-operation-policy';
 import { BookingCoverageGrant, CoverageGrantStatus } from '../booking-coverage/entities/booking-coverage-grant.entity';
 import { coverageAllows, findCoverage } from '../booking-coverage/coverage-policy';
+import {
+  isActiveSupportStaff,
+  listSupportedBookingIds,
+} from '../large-order-support/large-order-support.policy';
 import { BookingCoverageService } from '../booking-coverage/booking-coverage.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { StaffAvailabilityService } from '../staff-availability/staff-availability.service';
@@ -83,7 +87,16 @@ export class GuestWorkService {
           ? ({ id: 'grant-1', endAt: new Date(now.getTime() + 3600000), completionDeadline: new Date(now.getTime() + 3600000) } as any)
           : null);
     if (grant) return { grant, isDelegated: String(task.assignedStaffId) !== String(actor.id) };
+    // Người hỗ trợ đơn nhiều vé nhận được việc chưa ai làm, không giành việc đồng nghiệp đang thực hiện.
+    if ((!task.activeExecutorId || String(task.activeExecutorId) === String(actor.id)) &&
+        (await this.isSupportStaff(em, task.bookingId, actor.id))) {
+      return { grant: null, isDelegated: String(task.assignedStaffId) !== String(actor.id) };
+    }
     throw new ForbiddenException('Không phải người được giao hoặc chưa có ủy quyền đúng loại công việc.');
+  }
+
+  private async isSupportStaff(em: any, bookingId: string, staffId: string): Promise<boolean> {
+    return typeof em?.query === 'function' && (await isActiveSupportStaff(em, bookingId, staffId));
   }
 
   private async pickAssignee(booking: Booking): Promise<string | null> {
@@ -172,7 +185,7 @@ export class GuestWorkService {
         const hasCov = this.coverageService
           ? await this.coverageService.isStaffCoveringTask(booking.id, actor.id, dto.type || WorkTaskType.SERVICE_REQUEST, new Date())
           : Boolean(await findCoverage(this.dataSource.manager, booking.id, actor.id, dto.type || WorkTaskType.SERVICE_REQUEST, new Date()));
-        if (!hasCov) {
+        if (!hasCov && !(await this.isSupportStaff(this.dataSource, booking.id, actor.id))) {
           throw new ForbiddenException('Cần là người phụ trách, quản lý hoặc có ủy quyền đúng loại công việc để tạo nhiệm vụ.');
         }
       }
@@ -634,7 +647,7 @@ export class GuestWorkService {
           const hasCov = this.coverageService
             ? await this.coverageService.isStaffCoveringTask(booking.id, actor.id, taskType, claimedTime, dto.taskId)
             : Boolean(await findCoverage(this.dataSource.manager, booking.id, actor.id, taskType, claimedTime, dto.taskId));
-          if (!hasCov) {
+          if (!hasCov && !(await this.isSupportStaff(this.dataSource, booking.id, actor.id))) {
             throw new ForbiddenException('Cần là người phụ trách, quản lý hoặc có ủy quyền đúng loại công việc tại thời điểm thực hiện để ghi nhận công việc.');
           }
         } else if (typeof (this.dataSource as any)?.query === 'function') {
@@ -696,12 +709,21 @@ export class GuestWorkService {
       return this.taskRepo.find({ where, order: { createdAt: 'DESC' } });
     }
     const now = new Date();
+    const supportedBookingIds =
+      typeof this.dataSource?.query === 'function'
+        ? await listSupportedBookingIds(this.dataSource, staffId)
+        : [];
     const qb = this.taskRepo.createQueryBuilder('t')
       .innerJoin('hotel_staff', 'hs', 'hs.hotel_id = t.hotel_id AND hs.staff_user_id = :staffId AND hs.status = \'ACTIVE\'', { staffId })
       .leftJoin('booking_coverage_grants', 'g',
         'g.booking_id = t.booking_id AND g.delegate_staff_id = :staffId AND g.status = \'ACTIVE\' AND g.start_at <= :now AND g.end_at > :now',
         { staffId, now })
-      .where('(t.assigned_staff_id = :staffId OR t.active_executor_id = :staffId OR g.id IS NOT NULL)', { staffId })
+      .where(
+        `(t.assigned_staff_id = :staffId OR t.active_executor_id = :staffId OR g.id IS NOT NULL${
+          supportedBookingIds.length > 0 ? ' OR t.booking_id IN (:...supportedBookingIds)' : ''
+        })`,
+        supportedBookingIds.length > 0 ? { staffId, supportedBookingIds } : { staffId },
+      )
       .orderBy('t.created_at', 'DESC');
     if (status) qb.andWhere('t.status = :status', { status });
     const rows = await qb.getMany();
@@ -714,6 +736,8 @@ export class GuestWorkService {
       if (String(t.assignedStaffId) === String(staffId)) { filtered.push(t); continue; }
       if (String(t.activeExecutorId) === String(staffId) &&
           (!t.executionLeaseUntil || new Date(t.executionLeaseUntil) > now)) { filtered.push(t); continue; }
+      if ([WorkTaskStatus.CREATED, WorkTaskStatus.ASSIGNED].includes(t.status) &&
+          supportedBookingIds.includes(String(t.bookingId))) { filtered.push(t); continue; }
       if ([WorkTaskStatus.CREATED, WorkTaskStatus.ASSIGNED].includes(t.status) &&
           await findCoverage(this.taskRepo.manager, t.bookingId, staffId, t.type, now, t.id)) {
         filtered.push(t);
@@ -743,7 +767,7 @@ export class GuestWorkService {
         const hasCov = this.coverageService
           ? await this.coverageService.isStaffCoveringTask(booking.id, actor.id, WorkTaskType.SERVICE_REQUEST, new Date())
           : false;
-        if (!isTaskMember && !hasCov) {
+        if (!isTaskMember && !hasCov && !(await this.isSupportStaff(this.dataSource, booking.id, actor.id))) {
           return tasks.map((t) => ({ ...t, description: null })) as GuestWorkTask[];
         }
       }
@@ -768,7 +792,7 @@ export class GuestWorkService {
         const hasCov = this.coverageService
           ? await this.coverageService.isStaffCoveringTask(task.bookingId, actor.id, task.type, new Date(), task.id)
           : false;
-        if (!hasCov) {
+        if (!hasCov && !(await this.isSupportStaff(this.dataSource, task.bookingId, actor.id))) {
           throw new ForbiddenException('NOT_TASK_EXECUTOR: Bạn không được phân công thực hiện nhiệm vụ này.');
         }
       }

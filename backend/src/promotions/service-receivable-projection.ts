@@ -19,6 +19,7 @@ export interface ServiceReceivableProjection {
   remainingPayable: number;
   settlementStatus:
     | 'UNPAID'
+    | 'PAID_ONLINE'
     | 'PARTIALLY_OFFSET'
     | 'SETTLED_BY_BENEFIT'
     | 'SETTLED_AT_CHECKOUT'
@@ -37,7 +38,7 @@ export function computeServiceReceivableProjection(
   ledgerEntries: Array<
     Pick<BookingBenefitLedger, 'serviceRequestId' | 'entryType' | 'amountDelta' | 'quotaDelta'>
   >,
-  options?: { settledAtCheckoutByCash?: boolean },
+  options?: { settledAtCheckoutByCash?: boolean; paidOnline?: boolean },
 ): ServiceReceivableProjection {
   const srEntries = (ledgerEntries || []).filter(
     (e) => String(e.serviceRequestId) === String(sr.id),
@@ -86,7 +87,7 @@ export function computeServiceReceivableProjection(
   const rawAfterCredits = isCancelled ? 0 : Math.max(0, netTotal - creditsApplied);
   const cashPaid = isCancelled
     ? 0
-    : options?.settledAtCheckoutByCash
+    : options?.settledAtCheckoutByCash || options?.paidOnline
       ? rawAfterCredits
       : Math.max(0, Math.round(Number((sr as any).cashPaid || 0)));
   const amountDue = isCancelled ? 0 : Math.max(0, rawAfterCredits - cashPaid);
@@ -96,7 +97,9 @@ export function computeServiceReceivableProjection(
     : amountDue === 0
       ? options?.settledAtCheckoutByCash && rawAfterCredits > 0
         ? 'SETTLED_AT_CHECKOUT'
-        : 'SETTLED_BY_BENEFIT'
+        : options?.paidOnline && rawAfterCredits > 0
+          ? 'PAID_ONLINE'
+          : 'SETTLED_BY_BENEFIT'
       : creditsApplied > 0
         ? 'PARTIALLY_OFFSET'
         : 'UNPAID';
